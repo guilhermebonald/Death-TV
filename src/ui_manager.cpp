@@ -10,6 +10,7 @@
 #include <string.h>
 #include <strings.h>
 
+#include "ac_engine.h"
 #include "cast_net.h"
 #include "ir_engine.h"
 #include "storage_manager.h"
@@ -22,7 +23,7 @@
 // Screen text is Portuguese, so the fonts are the ones that carry accents.
 
 static const char kName[] = "DEATH TV";
-static const char kVersion[] = "1.1.0";
+static const char kVersion[] = "1.2.0";
 
 enum Screen : uint8_t {
     SCR_BOOT = 0,
@@ -38,9 +39,10 @@ enum Screen : uint8_t {
     SCR_SD,
     SCR_SIGS,
     SCR_HELP,
+    SCR_AC,
 };
 
-enum Tab : uint8_t { TAB_REMOTE = 0, TAB_SWEEP, TAB_BLAST, TAB_NET, TAB_MORE, TAB_COUNT };
+enum Tab : uint8_t { TAB_REMOTE = 0, TAB_SWEEP, TAB_BLAST, TAB_AC, TAB_NET, TAB_MORE, TAB_COUNT };
 
 struct Input {
     bool edge;
@@ -95,7 +97,7 @@ static char blast_code[20] = "";
 static uint32_t boot_at = 0;
 static bool first_run = false;
 
-static const char* const kTabName[TAB_COUNT] = {"Controle", "Buscar", "BF", "Rede", "Mais"};
+static const char* const kTabName[TAB_COUNT] = {"Controle", "Buscar", "BF", "Ar", "Rede", "Mais"};
 // Brasil first: the catalog, the sweep and the power blast put the
 // Brazilian brands in front in every region (see kBrazil).
 static const char* const kRegionName[] = {"Brasil", "Américas", "Europa", "Ásia", "Japão", "Oceania", "Todas"};
@@ -226,7 +228,7 @@ static void top_bar(const char* where) {
     hline(0, 15, 240, C_LINE);
 }
 
-// The five tabs. Each is as wide as its name, and the space left over is
+// The six tabs. Each is as wide as its name, and the space left over is
 // shared out evenly. A short message takes their place for a moment.
 static void tab_bar(int active) {
     hline(0, 118, 240, C_LINE);
@@ -853,6 +855,154 @@ static void draw_sweep() {
     paint_end();
 }
 
+// ---- Ar: air conditioners ----
+// An AC remote sends the whole state on every key, so every change is sent
+// at once, like the unit's own remote. The state is kept across power-ups.
+
+static AcState ac;
+static bool ac_ready = false;
+static bool ac_auto = false;
+static uint32_t ac_auto_at = 0;
+static uint32_t ac_sent_at = 0;
+static constexpr uint32_t kAcAutoGap = 2000;  // time to hear the unit beep
+
+static void ac_load() {
+    if (ac_ready) return;
+    ac_ready = true;
+    AcState s;
+    if (storage_ac_get((uint8_t*)&s, sizeof(s)) && s.brand < ac_count() && s.mode < AC_MODE_N &&
+        s.fan < AC_FAN_N && s.temp >= kAcTempMin && s.temp <= kAcTempMax) {
+        ac = s;
+    } else {
+        ac = ac_default(0);
+    }
+}
+
+static void ac_save() { storage_ac_set((const uint8_t*)&ac, sizeof(ac)); }
+
+static void ac_fire() {
+    if (!ac_send(ac)) {
+        set_note("Marca não disponível");
+        blip(220, 24);
+        return;
+    }
+    ac_sent_at = millis();
+    ac_save();
+    if (!ac_auto) blip(1800, 16);
+    dirty = true;
+}
+
+static void ac_step_brand(int dir) {
+    const int n = ac_count();
+    ac.brand = (uint8_t)((ac.brand + dir + n) % n);
+    ac_save();
+    dirty = true;
+}
+
+static void draw_ac() {
+    ac_load();
+    paint_begin();
+    top_bar("Ar-condicionado");
+    text_at(ac_name(ac.brand), 8, 19, C_INK, F_L);
+    char pos[16];
+    snprintf(pos, sizeof(pos), "%d de %d", ac.brand + 1, ac_count());
+    text_right(pos, 232, 22, C_DIM, F_S);
+    if (ac_auto) text_at("Procurando. A para quando apitar", 8, 35, C_ACC, F_S);
+    else if (ac_sub(ac.brand)[0]) text_at(ac_sub(ac.brand), 8, 35, C_DIM, F_S);
+
+    const bool flashed = millis() - ac_sent_at < 160;
+    fill_r(8, 50, 96, 40, 6, C_CARD);
+    draw_r(8, 50, 96, 40, 6, flashed ? C_RED : (ac_auto ? C_ACC : C_LINE));
+    char temp[8];
+    snprintf(temp, sizeof(temp), "%d°C", ac.temp);
+    text_center(temp, 56, 62, ac.power ? C_INK : C_DIM, F_L);
+    text_center(ac.power ? "Ligado" : "Desligado", 56, 80, ac.power ? C_ACC : C_DIM, F_S);
+
+    static const char* const labels[3] = {"Modo", "Vento", "Direção"};
+    const char* values[3] = {ac_mode_name(ac.mode), ac_fan_name(ac.fan), ac.swing ? "Movendo" : "Fixa"};
+    for (int i = 0; i < 3; ++i) {
+        const int y = 52 + i * 13;
+        text_at(labels[i], 112, y, C_DIM, F_S);
+        text_right(values[i], 232, y, C_INK, F_S);
+    }
+    if (ac_auto) {
+        uint32_t gone = millis() - ac_auto_at;
+        if (gone > kAcAutoGap) gone = kAcAutoGap;
+        bar(8, 92, 224, 3, (int)(100 * (kAcAutoGap - gone) / kAcAutoGap), C_ACC);
+    }
+    int x = hint(8, 94, "P", "liga");
+    x = hint(x, 94, "; .", "temp");
+    x = hint(x, 94, "M", "modo");
+    hint(x, 94, "V", "vento");
+    x = hint(8, 106, "D", "direção");
+    x = hint(x, 106, ", /", "marca");
+    hint(x, 106, "A", ac_auto ? "para" : "busca");
+    tab_bar(TAB_AC);
+    paint_end();
+}
+
+static void handle_ac(const Input& in) {
+    ac_load();
+    if (ac_auto) {
+        // Each brand gets "on, cooling at 24" and some time to beep.
+        if (millis() - ac_auto_at >= kAcAutoGap) {
+            ac_step_brand(1);
+            for (int n = 0; n < ac_count() && ac_repeat(ac.brand); ++n) ac_step_brand(1);
+            ac_fire();
+            ac_auto_at = millis();
+        }
+        static uint32_t painted = 0;
+        if (millis() - painted > 100) {
+            painted = millis();
+            dirty = true;
+        }
+        if (in.edge && (has_char(in, 'a') || in.esc || in.enter || in.space)) {
+            ac_auto = false;
+            set_note(ac_name(ac.brand));
+            blip(980, 18);
+            dirty = true;
+        }
+        return;
+    }
+    if (!in.edge) return;
+    bool send = false;
+    if (has_char(in, 'p')) {
+        ac.power = !ac.power;
+        send = true;
+    } else if ((in.up || in.vol_up) && ac.temp < kAcTempMax) {
+        ac.temp++;
+        send = true;
+    } else if ((in.down || in.vol_down) && ac.temp > kAcTempMin) {
+        ac.temp--;
+        send = true;
+    } else if (has_char(in, 'm')) {
+        ac.mode = (uint8_t)((ac.mode + 1) % AC_MODE_N);
+        send = true;
+    } else if (has_char(in, 'v')) {
+        ac.fan = (uint8_t)((ac.fan + 1) % AC_FAN_N);
+        send = true;
+    } else if (has_char(in, 'd')) {
+        ac.swing = !ac.swing;
+        send = true;
+    } else if (in.left || in.right) {
+        ac_step_brand(in.right ? 1 : -1);
+    } else if (in.enter || in.space) {
+        send = true;
+    } else if (has_char(in, 'a')) {
+        ac_auto = true;
+        ac.power = 1;
+        ac.mode = AC_COOL;
+        ac.temp = 24;
+        ac.fan = AC_FAN_AUTO;
+        ac.swing = 0;
+        ac_fire();
+        ac_auto_at = millis();
+        blip(1800, 16);
+    }
+    if (send) ac_fire();
+    dirty = true;
+}
+
 // ---- BF (Brute Force): power codes for every TV nearby ----
 
 static bool same_power(const IrKey& a, const IrKey& b) {
@@ -1060,7 +1210,8 @@ static const char* const kHelp[] = {
     "",
     "1 Controle    2 Buscar",
     "3 BF (Brute Force)",
-    "4 Rede        5 Mais",
+    "4 Ar          5 Rede",
+    "6 Mais",
     "Tab passa para a próxima.",
     "` volta. Ctrl+M liga o som.",
     "",
@@ -1104,6 +1255,16 @@ static const char* const kHelp[] = {
     "de cada marca do catálogo e",
     "depois os do TV-B-Gone, cada",
     "um uma vez. OK começa e para.",
+    "",
+    "AR",
+    "",
+    "Ar-condicionado. Cada tecla",
+    "manda tudo de uma vez:",
+    "P liga, ; . temperatura,",
+    "M modo, V vento, D direção.",
+    ", / troca a marca. A procura:",
+    "manda liga em cada marca;",
+    "aperte A quando o ar apitar.",
     "",
     "MAIS",
     "",
@@ -1755,6 +1916,7 @@ static int tab_now() {
         case SCR_NET: return cast_active() && cast_view() == CAST_PAD ? TAB_REMOTE : TAB_NET;
         case SCR_NAME: return name_back == SCR_SWEEP ? TAB_SWEEP : TAB_REMOTE;
         case SCR_POWER: return TAB_BLAST;
+        case SCR_AC: return TAB_AC;
         default: return TAB_MORE;
     }
 }
@@ -1782,6 +1944,10 @@ static void switch_tab(int tab) {
         blast_code[0] = 0;
         build_blast();
         screen = SCR_POWER;
+    } else if (tab == TAB_AC) {
+        ac_auto = false;
+        ac_load();
+        screen = SCR_AC;
     } else if (tab == TAB_NET) {
         if (wifi_pad) cast_back();
         screen = SCR_NET;
@@ -2183,6 +2349,7 @@ static void draw_current() {
         case SCR_NET: draw_net(); break;
         case SCR_MORE: draw_list("Mais", kMoreN, more_label, more_sub, "", hints_more); break;
         case SCR_POWER: draw_power(); break;
+        case SCR_AC: draw_ac(); break;
         case SCR_NAME: draw_name(); break;
         case SCR_FAVS: draw_list("Salvos", storage_count(), fav_label, fav_sub, "Nenhuma TV salva ainda", hints_favs); break;
         case SCR_BRANDS: draw_list("Marcas", here_count(), here_label, here_sub, "Nenhuma marca nesta região", hints_brands); break;
@@ -2222,8 +2389,9 @@ void ui_loop() {
         if (has_char(in, '1')) tab = TAB_REMOTE;
         else if (has_char(in, '2')) tab = TAB_SWEEP;
         else if (has_char(in, '3')) tab = TAB_BLAST;
-        else if (has_char(in, '4')) tab = TAB_NET;
-        else if (has_char(in, '5')) tab = TAB_MORE;
+        else if (has_char(in, '4')) tab = TAB_AC;
+        else if (has_char(in, '5')) tab = TAB_NET;
+        else if (has_char(in, '6')) tab = TAB_MORE;
         else if (in.tab) tab = (tab_now() + 1) % TAB_COUNT;
         if (tab >= 0) {
             switch_tab(tab);
@@ -2264,6 +2432,7 @@ void ui_loop() {
         case SCR_NET: handle_net(in); break;
         case SCR_MORE: handle_more(in); break;
         case SCR_POWER: handle_power(in); break;
+        case SCR_AC: handle_ac(in); break;
         case SCR_NAME:
             if (in.edge && in.esc) {
                 screen = name_back;

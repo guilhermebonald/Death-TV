@@ -1,20 +1,20 @@
 # DEATH TV
 
-**Controle remoto infravermelho e por Wi-Fi para o M5Stack Cardputer ADV, com a interface em português.**
+**Controle remoto infravermelho e por Wi-Fi para o M5Stack Cardputer ADV, para TVs e ar-condicionado, com a interface em português.**
 
-Versão 1.1.0. É uma variação do [META TV 1.1.10](https://github.com/Katiuxa/Meta-TV-IR/releases/tag/v1.1.10), de Katiuxa: o catálogo de códigos e os controles de rede vêm de lá. A interface, a navegação e as correções listadas no fim são desta versão.
+Versão 1.2.0. É uma variação do [META TV 1.1.10](https://github.com/Katiuxa/Meta-TV-IR/releases/tag/v1.1.10), de Katiuxa: o catálogo de códigos e os controles de rede vêm de lá. A interface, a navegação e as correções listadas no fim são desta versão.
 
-O aparelho liga direto no controle da última TV usada. As teclas do Cardputer são as teclas da TV: não há um cursor para levar até o botão. O resto fica em cinco abas.
+O aparelho liga direto no controle da última TV usada. As teclas do Cardputer são as teclas da TV: não há um cursor para levar até o botão. O resto fica em seis abas.
 
 ![Controle](preview/telas/07-controle-ir.png)
 
-| Buscar | BF (Brute Force) | Rede |
+| Buscar | BF (Brute Force) | Ar |
 | :---: | :---: | :---: |
-| ![Buscar](preview/telas/04-buscar.png) | ![Brute Force](preview/telas/13-brute-force-rodando.png) | ![Rede](preview/telas/29-rede-acoes-da-tv.png) |
+| ![Buscar](preview/telas/04-buscar.png) | ![Brute Force](preview/telas/13-brute-force-rodando.png) | ![Ar](preview/telas/15-ar-ligado.png) |
 
-| Região | Marcas | Mais |
+| Rede | Marcas | Mais |
 | :---: | :---: | :---: |
-| ![Região](preview/telas/02-regiao-primeira-vez.png) | ![Marcas](preview/telas/17-marcas.png) | ![Mais](preview/telas/14-mais.png) |
+| ![Rede](preview/telas/33-rede-acoes-da-tv.png) | ![Marcas](preview/telas/21-marcas.png) | ![Mais](preview/telas/18-mais.png) |
 
 As imagens são geradas no PC pelo próprio código da interface, com a mesma biblioteca gráfica e as mesmas fontes do aparelho: `bash preview/sim/build.sh` (precisa de `g++` e de Python com Pillow). Todas as telas estão em `preview/telas`.
 
@@ -27,8 +27,9 @@ As imagens são geradas no PC pelo próprio código da interface, com a mesma bi
 | `1` | **Controle** | O controle da TV escolhida, por infravermelho ou por Wi-Fi |
 | `2` | **Buscar** | Descobrir a marca de uma TV desconhecida |
 | `3` | **BF** | Brute Force: liga ou desliga as TVs por perto |
-| `4` | **Rede** | Achar as TVs do Wi-Fi, controlar por rede e abrir um vídeo do YouTube |
-| `5` | **Mais** | Salvos, marcas, região, som e ajuda |
+| `4` | **Ar** | Controle de ar-condicionado |
+| `5` | **Rede** | Achar as TVs do Wi-Fi, controlar por rede e abrir um vídeo do YouTube |
+| `6` | **Mais** | Salvos, marcas, região, som e ajuda |
 
 `Tab` passa para a aba seguinte. A crase (`` ` ``) volta. `Ctrl+M` liga e desliga o som.
 
@@ -89,6 +90,43 @@ O Brute Force manda primeiro o código de liga de cada marca do catálogo na reg
 
 ---
 
+## Ar (ar-condicionado)
+
+![Ar](preview/telas/16-ar-ajustes.png)
+
+Como no controle do próprio ar, cada tecla manda o estado inteiro: ligado, modo, temperatura, ventilação e direção. O aparelho guarda o último ar usado.
+
+| Tecla | No ar |
+| :--- | :--- |
+| `P` | Liga / desliga |
+| `;` `.` ou `=` `-` | Temperatura, de 16 a 30 °C |
+| `M` | Modo: frio, quente, auto, secar, ventilar |
+| `V` | Ventilação: auto, baixa, média, alta |
+| `D` | Direção do vento: fixa ou movendo |
+| `,` `/` | Troca a marca |
+| `OK` | Manda de novo |
+| `A` | Busca: manda "liga, frio, 24 °C" em um protocolo de cada vez, a cada 2 segundos. Aperte `A` quando o ar apitar |
+
+A lista começa pelas marcas vendidas no Brasil. Cada nome só aparece ligado a um protocolo quando um controle daquela marca foi capturado e decodificado nele (detalhes em `tools/BRASIL_AC.md`):
+
+| Marca | Protocolo |
+| :--- | :--- |
+| Springer Midea, Elgin, Komeco | Coolix |
+| LG Dual Inverter | LG2 (controle AKB75215403) |
+| Samsung WindFree / Digital Inverter | Samsung |
+| Consul | Whirlpool |
+| Electrolux | Gree ou Electra |
+| Philco | Mirage |
+| Gree, Tosot, Trane | Gree |
+| Agratto, TCL / Semp TCL | TCL |
+| Midea (controles novos), Carrier | Midea |
+
+Depois vêm Fujitsu, Daikin, Hitachi, Panasonic, Toshiba, Haier, Mitsubishi e outras, 72 entradas no total, de 65 protocolos da biblioteca IRremoteESP8266. Marcas sem captura pública (Britânia, EOS, Rheem, Brastemp) podem ser achadas com a busca `A`.
+
+Os sinais foram conferidos no PC com as capturas dos controles: modo e temperatura batem em todas as marcas acima. Em algumas capturas a ventilação tem outro nome (o "baixa" do Springer capturado é, no protocolo, a ventilação automática). Testado num **Springer Midea** de verdade: liga, desliga e muda a temperatura. As outras marcas ainda não foram testadas em aparelhos.
+
+---
+
 ## Mais
 
 * **Salvos:** até 8 TVs. `OK` usa no Controle, `Del` apaga.
@@ -126,11 +164,12 @@ A senha do Wi-Fi é digitada no aparelho. O `wifi.txt` deste repositório é um 
 
 ## O que mudou em relação ao META TV 1.1.10
 
-* **Interface nova.** Controle primeiro, cinco abas, textos em português com acentos, teclas diretas no lugar do cursor.
+* **Interface nova.** Controle primeiro, seis abas, textos em português com acentos, teclas diretas no lugar do cursor.
 * **Endereço do YouTube.** O endereço em que a TV abre aplicativos vem na resposta da descrição dela, e agora é lido de lá.
 * **A busca pergunta.** Envia a pergunta SSDP duas vezes, em vez de só esperar a TV se anunciar.
 * **O Brute Force passa uma vez.** Uma segunda passada religava a TV que a primeira tinha desligado.
 * **Região Brasil e marcas brasileiras primeiro.** Na busca, no modo automático, na lista de marcas e no Brute Force.
+* **Aba Ar, para ar-condicionado**, com marcas brasileiras na frente e busca automática.
 * **Aba própria para o Brute Force (BF)**, com os códigos de liga/desliga do TV-B-Gone (listas da América do Norte e da Europa) depois do catálogo.
 * **Códigos NECext saem inteiros.** O segundo byte do comando era trocado pelo inverso do primeiro. Isso corrige o volume da Magnavox e os arquivos `NECext` do cartão SD.
 * **A tela não trava.** Pareamento, teclas e pedidos à TV rodam em uma tarefa em segundo plano.

@@ -5,6 +5,7 @@
 #include <M5Cardputer.h>
 #include <SD.h>
 
+#include "ac_engine.h"
 #include "cast_net.h"
 #include "ir_engine.h"
 #include "sim.h"
@@ -86,6 +87,29 @@ void storage_set_last(uint8_t kind, uint8_t index) {
 }
 const char* storage_status() { return "NVS"; }
 bool storage_sd_ready() { return false; }
+bool storage_ac_get(uint8_t*, int) { return false; }
+void storage_ac_set(const uint8_t*, int) {}
+
+// ---- air conditioners: the real list, nothing sent ----
+#define AC_BRAND(name, sub, proto, model) {name, sub},
+static const struct { const char* name; const char* sub; } sim_ac[] = {
+#include "ac_brands.inc"
+};
+#undef AC_BRAND
+int ac_count() { return (int)(sizeof(sim_ac) / sizeof(sim_ac[0])); }
+const char* ac_name(int b) { return b >= 0 && b < ac_count() ? sim_ac[b].name : ""; }
+const char* ac_sub(int b) { return b >= 0 && b < ac_count() ? sim_ac[b].sub : ""; }
+const char* ac_mode_name(uint8_t m) {
+    static const char* const n[AC_MODE_N] = {"Frio", "Quente", "Auto", "Secar", "Ventilar"};
+    return m < AC_MODE_N ? n[m] : "";
+}
+const char* ac_fan_name(uint8_t f) {
+    static const char* const n[AC_FAN_N] = {"Auto", "Baixa", "Média", "Alta"};
+    return f < AC_FAN_N ? n[f] : "";
+}
+bool ac_send(const AcState&) { return true; }
+bool ac_repeat(int) { return false; }
+AcState ac_default(uint8_t brand) { return AcState{brand, 0, AC_COOL, 24, AC_FAN_AUTO, 0}; }
 
 // ---- infrared ----
 void ir_begin() {}

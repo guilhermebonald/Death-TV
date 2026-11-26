@@ -137,7 +137,21 @@ int main(int argc, char** argv) {
     shot("brute-force-rodando");
     enter();
 
-    ch('5');
+    ch('4');
+    shot("ar");
+    ch('p');
+    shot("ar-ligado");
+    ch(';');
+    ch('m');
+    ch('v');
+    shot("ar-ajustes");
+    ch('a');
+    loops(3);
+    shot("ar-busca");
+    ch('a');
+    rest();
+
+    ch('6');
     shot("mais");
     ch('.');
     ch('.');
@@ -166,7 +180,7 @@ int main(int argc, char** argv) {
     shot("ajuda-rolada");
     esc();
 
-    ch('4');
+    ch('5');
     shot("rede-desligada");
     snprintf(sim_cast.ssid, sizeof(sim_cast.ssid), "Casa-5G");
     const char* const nets[] = {"Casa-5G", "Vizinho_2.4G", "CLARO_WIFI_8F2A", "Padaria"};

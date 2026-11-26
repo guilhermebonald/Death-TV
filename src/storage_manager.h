@@ -43,5 +43,9 @@ void storage_set_region(uint8_t region);
 uint8_t storage_last_kind();
 uint8_t storage_last_index();
 void storage_set_last(uint8_t kind, uint8_t index);
+// The air conditioner screen: its last state as raw bytes (see AcState).
+// Returns false when nothing was saved yet.
+bool storage_ac_get(uint8_t* data, int len);
+void storage_ac_set(const uint8_t* data, int len);
 const char* storage_status();
 bool storage_sd_ready();

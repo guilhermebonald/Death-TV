@@ -328,6 +328,21 @@ void storage_set_last(uint8_t kind, uint8_t index) {
     prefs.end();
 }
 
+bool storage_ac_get(uint8_t* data, int len) {
+    Preferences prefs;
+    if (!prefs.begin("irblade", true)) return false;
+    const bool ok = prefs.getBytesLength("ac") == (size_t)len && prefs.getBytes("ac", data, len) == (size_t)len;
+    prefs.end();
+    return ok;
+}
+
+void storage_ac_set(const uint8_t* data, int len) {
+    Preferences prefs;
+    if (!prefs.begin("irblade", false)) return;
+    prefs.putBytes("ac", data, len);
+    prefs.end();
+}
+
 const char* storage_status() {
     ensure_sd();
     return g_status;
