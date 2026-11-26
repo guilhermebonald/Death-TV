@@ -6,16 +6,24 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 #include "ir_database.h"
+#include "net_worker.h"
 
 // Local TV remotes. Button names are the published ones for each brand.
 // Samsung and LG speak WebSocket. Sony, Roku, Panasonic and Philips speak HTTP.
 // The Allow / PIN step is theirs. This device only keeps the token they return.
+//
+// Two tasks meet in this file. The Arduino loop calls the wifi_remote_*
+// functions: it owns the PIN field and hands out a session number each time
+// a remote is opened or closed. Everything that talks to the TV (sockets,
+// buffers, the stored token) runs on the network worker. They share g_state,
+// the key counter and the two flags below it, and nothing else.
 
 enum Kind : uint8_t {
     KIND_NONE = 0,
@@ -29,20 +37,44 @@ enum Kind : uint8_t {
 
 static constexpr char kNv[] = "metatvkey";
 
-static WifiPhase g_phase = WIFI_PHASE_OFF;
+// Shared. g_state is the session number (upper 24 bits) and its phase.
+static std::atomic<uint32_t> g_state{WIFI_PHASE_OFF};
+static std::atomic<bool> g_changed{false};
+static std::atomic<bool> g_key_failed{false};
+static std::atomic<int> g_keys_waiting{0};
+
+// Arduino loop only.
+static uint32_t g_ui_session = 0;
+static uint8_t g_ui_kind = 0;
+static char g_pin[10];
+
+// Network worker only.
+static uint32_t g_session = 0;
 static Kind g_kind = KIND_NONE;
 static char g_ip[16];
 static char g_secret[180];
-static char g_pin[10];
 static char g_tx[640];
 static char g_rx[512];
 static char g_path[240];
-static uint32_t g_gen = 0;
-static uint32_t g_arm_at = 0;
-static bool g_started = false;
 static bool g_ptr_asked = false;
 static bool g_reopen = false;
 static bool g_reopen_used = false;
+
+struct OpenArg {
+    uint32_t session;
+    uint8_t kind;
+    char ip[16];
+};
+
+struct KeyArg {
+    uint32_t session;
+    uint8_t key;
+};
+
+struct PinArg {
+    uint32_t session;
+    char pin[10];
+};
 
 static WiFiClient g_plain;
 static WiFiClient g_plain2;
@@ -59,10 +91,26 @@ static void copy_cap(char* dst, int cap, const char* src) {
     dst[i] = 0;
 }
 
+static WifiPhase phase_now() { return (WifiPhase)(g_state.load() & 0xFF); }
+
+// Worker: false once the loop closed this remote or opened another one.
+static bool current() { return (g_state.load() >> 8) == g_session; }
+
+// Worker: the phase only moves while the session is still the one on screen,
+// so a slow reply from a TV the user already left cannot change the display.
 static void set_phase(WifiPhase phase) {
-    if (g_phase == phase) return;
-    g_phase = phase;
+    uint32_t seen = g_state.load();
+    while ((seen >> 8) == g_session) {
+        if ((seen & 0xFF) == (uint32_t)phase) return;
+        if (g_state.compare_exchange_weak(seen, (g_session << 8) | (uint32_t)phase)) {
+            g_changed.store(true);
+            return;
+        }
+    }
 }
+
+// Loop: the phase of the session it just numbered.
+static void ui_phase(WifiPhase phase) { g_state.store((g_ui_session << 8) | (uint32_t)phase); }
 
 static Kind kind_of(const char* brand) {
     if (!brand || !brand[0]) return KIND_NONE;
@@ -317,8 +365,8 @@ static int http_req(const char* url, bool post, const char* ctype, const char* b
     return code;
 }
 
-static const char* map_key(int key) {
-    switch (g_kind) {
+static const char* map_key(uint8_t kind, int key) {
+    switch (kind) {
         case KIND_SAMSUNG:
             switch (key) {
                 case KEY_POWER: return "KEY_POWER";
@@ -551,38 +599,35 @@ static void on_text(const char* msg) {
             g_ptr_asked = true;
             ws_send(*g_ctl, "{\"type\":\"request\",\"id\":\"ptr\",\"uri\":\"ssap://com.webos.service.networkinput/getPointerInputSocket\"}");
         }
-        if (g_phase != WIFI_PHASE_READY) set_phase(WIFI_PHASE_WAIT);
+        if (phase_now() != WIFI_PHASE_READY) set_phase(WIFI_PHASE_WAIT);
         return;
     }
     if (strstr(msg, "\"PIN\"")) set_phase(WIFI_PHASE_PIN);
 }
 
-static bool pump_socket(WiFiClient* client) {
-    if (!client) return false;
-    bool changed = false;
+static void socket_lost() {
+    WifiPhase phase = phase_now();
+    if (phase == WIFI_PHASE_READY || phase == WIFI_PHASE_ALLOW || phase == WIFI_PHASE_PIN || phase == WIFI_PHASE_WAIT) {
+        set_phase(WIFI_PHASE_DOWN);
+    }
+}
+
+static void pump_socket(WiFiClient* client) {
+    if (!client) return;
     if (!client->connected() && !client->available()) {
-        if (g_phase == WIFI_PHASE_READY || g_phase == WIFI_PHASE_ALLOW || g_phase == WIFI_PHASE_PIN) {
-            set_phase(WIFI_PHASE_DOWN);
-            changed = true;
-        }
-        return changed;
+        socket_lost();
+        return;
     }
     for (int n = 0; n < 4; ++n) {
         int got = ws_recv(*client, g_rx, sizeof(g_rx));
         if (got < 0) {
-            if (g_phase == WIFI_PHASE_READY || g_phase == WIFI_PHASE_ALLOW || g_phase == WIFI_PHASE_PIN) {
-                set_phase(WIFI_PHASE_DOWN);
-                changed = true;
-            }
+            socket_lost();
             break;
         }
         if (got == 0 && !g_rx[0]) break;
-        WifiPhase before = g_phase;
         on_text(g_rx);
-        if (g_phase != before) changed = true;
         if (client->available() < 2) break;
     }
-    return changed;
 }
 
 static bool alive(const char* url) {
@@ -590,7 +635,7 @@ static bool alive(const char* url) {
     return code > 0;
 }
 
-static void connect_sony(uint32_t gen) {
+static void connect_sony() {
     secret_load('y');
     if (g_secret[0]) {
         char url[48];
@@ -598,7 +643,7 @@ static void connect_sony(uint32_t gen) {
         int code = http_req(url, true, "application/json",
                             "{\"method\":\"getPowerStatus\",\"id\":1,\"params\":[],\"version\":\"1.0\"}",
                             "Cookie", g_secret, nullptr, nullptr, nullptr, 0, nullptr, 0);
-        if (g_gen != gen) return;
+        if (!current()) return;
         if (code == 200) {
             set_phase(WIFI_PHASE_READY);
             return;
@@ -613,7 +658,7 @@ static void connect_sony(uint32_t gen) {
     int code = http_req(url, true, "application/json",
                         "{\"method\":\"actRegister\",\"id\":8,\"version\":\"1.0\",\"params\":[{\"clientid\":\"MetaTV:1\",\"nickname\":\"META TV\",\"level\":\"private\"},[{\"function\":\"WOL\",\"value\":\"yes\"}]]}",
                         nullptr, nullptr, nullptr, nullptr, nullptr, 0, cookie, sizeof(cookie));
-    if (g_gen != gen) return;
+    if (!current()) return;
     if (code < 0) {
         set_phase(WIFI_PHASE_DOWN);
         return;
@@ -624,17 +669,16 @@ static void connect_sony(uint32_t gen) {
         set_phase(WIFI_PHASE_READY);
         return;
     }
-    g_pin[0] = 0;
     set_phase(WIFI_PHASE_PIN);
 }
 
-static void connect_now(uint32_t gen) {
+static void connect_now() {
     char url[80];
     if (g_kind == KIND_SAMSUNG) {
         secret_load('s');
         bool ok = samsung_open(false, 8001);
-        if (!ok && g_gen == gen) ok = samsung_open(true, 8002);
-        if (g_gen != gen) {
+        if (!ok && current()) ok = samsung_open(true, 8002);
+        if (!current()) {
             stop_all();
             return;
         }
@@ -645,11 +689,11 @@ static void connect_now(uint32_t gen) {
         secret_load('l');
         WiFiClient* client = client_for(false, false);
         bool ok = ws_open(*client, g_ip, 3000, "/");
-        if (!ok && g_gen == gen) {
+        if (!ok && current()) {
             client = client_for(true, false);
             ok = ws_open(*client, g_ip, 3001, "/");
         }
-        if (g_gen != gen) {
+        if (!current()) {
             stop_all();
             return;
         }
@@ -664,7 +708,7 @@ static void connect_now(uint32_t gen) {
         return;
     }
     if (g_kind == KIND_SONY) {
-        connect_sony(gen);
+        connect_sony();
         return;
     }
     if (g_kind == KIND_ROKU) {
@@ -678,11 +722,11 @@ static void connect_now(uint32_t gen) {
         return;
     }
     bool ok = alive(url);
-    if (!ok && g_kind == KIND_PHILIPS && g_gen == gen) {
+    if (!ok && g_kind == KIND_PHILIPS && current()) {
         snprintf(url, sizeof(url), "http://%s:1925/6/system", g_ip);
         ok = alive(url);
     }
-    if (g_gen != gen) return;
+    if (!current()) return;
     set_phase(ok ? WIFI_PHASE_READY : WIFI_PHASE_DOWN);
 }
 
@@ -700,7 +744,6 @@ static bool sony_send(const char* code) {
     if (code_http == 401 || code_http == 403) {
         g_secret[0] = 0;
         secret_save('y', "");
-        g_pin[0] = 0;
         set_phase(WIFI_PHASE_PIN);
     }
     return false;
@@ -742,78 +785,12 @@ static bool http_key(const char* name) {
     return false;
 }
 
-void wifi_remote_begin(const char* ip, const char* brand) {
-    wifi_remote_end();
-    copy_cap(g_ip, sizeof(g_ip), ip);
-    g_pin[0] = 0;
-    g_secret[0] = 0;
-    g_ptr_asked = false;
-    g_reopen = false;
-    g_reopen_used = false;
-    g_started = false;
-    g_arm_at = millis();
-    g_kind = kind_of(brand);
-    if (!g_ip[0] || g_kind == KIND_NONE) {
-        set_phase(WIFI_PHASE_IR);
-        g_started = true;
-        return;
-    }
-    set_phase(WIFI_PHASE_WAIT);
-}
+// ---- Network worker ----
 
-void wifi_remote_end() {
-    ++g_gen;
-    stop_all();
-    g_started = true;
-    g_kind = KIND_NONE;
-    g_phase = WIFI_PHASE_OFF;
-}
-
-bool wifi_remote_poll() {
-    if (g_phase == WIFI_PHASE_OFF || g_phase == WIFI_PHASE_IR) return false;
-    bool changed = false;
-    if (!g_started && g_phase == WIFI_PHASE_WAIT) {
-        if (millis() - g_arm_at < 60) return false;
-        g_started = true;
-        uint32_t gen = g_gen;
-        connect_now(gen);
-        if (g_gen != gen) return false;
-        changed = true;
-    }
-    if (g_ctl) changed = pump_socket(g_ctl) || changed;
-    if (g_btn && g_btn != g_ctl) changed = pump_socket(g_btn) || changed;
-    if (g_reopen && g_kind == KIND_SAMSUNG && g_phase != WIFI_PHASE_OFF) {
-        g_reopen = false;
-        uint32_t gen = g_gen;
-        stop_all();
-        bool ok = samsung_open(false, 8001);
-        if (!ok && g_gen == gen) ok = samsung_open(true, 8002);
-        if (g_gen == gen) set_phase(ok ? WIFI_PHASE_ALLOW : WIFI_PHASE_DOWN);
-        changed = true;
-    }
-    return changed;
-}
-
-WifiPhase wifi_remote_phase() { return g_phase; }
-
-const char* wifi_remote_status() {
-    switch (g_phase) {
-        case WIFI_PHASE_WAIT: return "Connecting";
-        case WIFI_PHASE_ALLOW: return "Allow on the TV";
-        case WIFI_PHASE_PIN: return "Type the TV pin";
-        case WIFI_PHASE_READY: return "Ready";
-        case WIFI_PHASE_IR: return "This TV uses IR";
-        case WIFI_PHASE_DOWN: return "Keys use IR";
-        default: return "";
-    }
-}
-
-const char* wifi_remote_pin() { return g_pin; }
-
-bool wifi_remote_send(int key_id) {
-    if (g_phase != WIFI_PHASE_READY) return false;
+static bool send_key(int key_id) {
+    if (phase_now() != WIFI_PHASE_READY) return false;
     if (g_kind == KIND_ROKU && key_id == KEY_POWER) return http_key(nullptr);
-    const char* name = map_key(key_id);
+    const char* name = map_key(g_kind, key_id);
     if (!name) return false;
     if (g_kind == KIND_SAMSUNG) {
         if (!g_btn) return false;
@@ -835,8 +812,170 @@ bool wifi_remote_send(int key_id) {
     return http_key(name);
 }
 
+// Always leaves a phase behind: the loop shows "Connecting" until it does.
+static void send_pin(const char* pin) {
+    if (g_kind == KIND_LG) {
+        if (!g_ctl) {
+            set_phase(WIFI_PHASE_DOWN);
+            return;
+        }
+        snprintf(g_tx, sizeof(g_tx),
+                 "{\"type\":\"request\",\"id\":\"pin\",\"uri\":\"ssap://pairing/setPin\",\"payload\":{\"pin\":\"%s\"}}",
+                 pin);
+        set_phase(ws_send(*g_ctl, g_tx) ? WIFI_PHASE_ALLOW : WIFI_PHASE_DOWN);
+        return;
+    }
+    if (g_kind != KIND_SONY) {
+        set_phase(WIFI_PHASE_PIN);
+        return;
+    }
+    uint8_t raw[12];
+    int n = 0;
+    raw[n++] = ':';
+    for (int i = 0; pin[i] && n < (int)sizeof(raw); ++i) raw[n++] = (uint8_t)pin[i];
+    char auth[24];
+    b64(raw, n, auth, sizeof(auth));
+    char header[40];
+    snprintf(header, sizeof(header), "Basic %s", auth);
+    char url[56];
+    snprintf(url, sizeof(url), "http://%s/sony/accessControl", g_ip);
+    char cookie[180];
+    cookie[0] = 0;
+    int code = http_req(url, true, "application/json",
+                        "{\"method\":\"actRegister\",\"id\":8,\"version\":\"1.0\",\"params\":[{\"clientid\":\"MetaTV:1\",\"nickname\":\"META TV\",\"level\":\"private\"},[{\"function\":\"WOL\",\"value\":\"yes\"}]]}",
+                        "Authorization", header, nullptr, nullptr, nullptr, 0, cookie, sizeof(cookie));
+    if (!current()) return;
+    if (cookie[0] && code > 0) {
+        copy_cap(g_secret, sizeof(g_secret), cookie);
+        secret_save('y', g_secret);
+        set_phase(WIFI_PHASE_READY);
+        return;
+    }
+    set_phase(WIFI_PHASE_PIN);
+}
+
+static void job_open(const void* arg) {
+    const OpenArg* a = static_cast<const OpenArg*>(arg);
+    stop_all();
+    g_session = a->session;
+    g_kind = (Kind)a->kind;
+    copy_cap(g_ip, sizeof(g_ip), a->ip);
+    g_secret[0] = 0;
+    g_ptr_asked = false;
+    g_reopen = false;
+    g_reopen_used = false;
+    if (!current()) {
+        g_kind = KIND_NONE;
+        return;
+    }
+    connect_now();
+}
+
+static void job_key(const void* arg) {
+    const KeyArg* a = static_cast<const KeyArg*>(arg);
+    g_keys_waiting.fetch_sub(1);
+    if (a->session != g_session || !current()) return;
+    if (!send_key(a->key) && current()) g_key_failed.store(true);
+}
+
+static void job_pin(const void* arg) {
+    const PinArg* a = static_cast<const PinArg*>(arg);
+    if (a->session != g_session || !current()) return;
+    send_pin(a->pin);
+}
+
+// Between jobs: read what the TV says on its sockets, and let go of them once
+// the loop closed the remote.
+static void worker_idle() {
+    if (g_kind == KIND_NONE) return;
+    if (!current()) {
+        stop_all();
+        g_kind = KIND_NONE;
+        return;
+    }
+    if (g_ctl) pump_socket(g_ctl);
+    if (g_btn && g_btn != g_ctl) pump_socket(g_btn);
+    if (g_reopen && g_kind == KIND_SAMSUNG) {
+        g_reopen = false;
+        stop_all();
+        bool ok = samsung_open(false, 8001);
+        if (!ok && current()) ok = samsung_open(true, 8002);
+        set_phase(ok ? WIFI_PHASE_ALLOW : WIFI_PHASE_DOWN);
+    }
+}
+
+// ---- Arduino loop ----
+
+void wifi_remote_begin(const char* ip, const char* brand) {
+    g_ui_session = (g_ui_session + 1) & 0xFFFFFF;
+    g_ui_kind = kind_of(brand);
+    g_pin[0] = 0;
+    g_changed.store(false);
+    g_key_failed.store(false);
+    if (!ip || !ip[0] || g_ui_kind == KIND_NONE) {
+        ui_phase(WIFI_PHASE_IR);
+        return;
+    }
+    OpenArg a;
+    memset(&a, 0, sizeof(a));
+    a.session = g_ui_session;
+    a.kind = g_ui_kind;
+    copy_cap(a.ip, sizeof(a.ip), ip);
+    net_set_idle(worker_idle);
+    // The phase goes first. Whatever the worker sets after that is newer.
+    ui_phase(WIFI_PHASE_WAIT);
+    if (!net_post(job_open, &a, sizeof(a))) ui_phase(WIFI_PHASE_DOWN);
+}
+
+void wifi_remote_end() {
+    // A new number is enough. The worker sees it between jobs, closes the
+    // sockets, and drops what was still queued for the old one.
+    g_ui_session = (g_ui_session + 1) & 0xFFFFFF;
+    g_ui_kind = KIND_NONE;
+    ui_phase(WIFI_PHASE_OFF);
+}
+
+bool wifi_remote_poll() { return g_changed.exchange(false); }
+
+WifiPhase wifi_remote_phase() { return phase_now(); }
+
+const char* wifi_remote_status() {
+    switch (phase_now()) {
+        case WIFI_PHASE_WAIT: return "Connecting";
+        case WIFI_PHASE_ALLOW: return "Allow on the TV";
+        case WIFI_PHASE_PIN: return "Type the TV pin";
+        case WIFI_PHASE_READY: return "Ready";
+        case WIFI_PHASE_IR: return "This TV uses IR";
+        case WIFI_PHASE_DOWN: return "Keys use IR";
+        default: return "";
+    }
+}
+
+const char* wifi_remote_pin() { return g_pin; }
+
+bool wifi_remote_send(int key_id) {
+    if (phase_now() != WIFI_PHASE_READY) return false;
+    // This brand has no name for the key: say so now instead of queueing it.
+    bool roku_power = g_ui_kind == KIND_ROKU && key_id == KEY_POWER;
+    if (!roku_power && !map_key(g_ui_kind, key_id)) return false;
+    // A slow TV must not collect presses that play back after the key is released.
+    if (g_keys_waiting.load() >= 3) return false;
+    KeyArg a;
+    memset(&a, 0, sizeof(a));
+    a.session = g_ui_session;
+    a.key = (uint8_t)key_id;
+    g_keys_waiting.fetch_add(1);
+    if (!net_post(job_key, &a, sizeof(a))) {
+        g_keys_waiting.fetch_sub(1);
+        return false;
+    }
+    return true;
+}
+
+bool wifi_remote_failed() { return g_key_failed.exchange(false); }
+
 void wifi_remote_type(char c) {
-    if (g_phase != WIFI_PHASE_PIN) return;
+    if (phase_now() != WIFI_PHASE_PIN) return;
     if (c < '0' || c > '9') return;
     int n = (int)strlen(g_pin);
     if (n >= 8) return;
@@ -851,41 +990,19 @@ void wifi_remote_backspace() {
 }
 
 bool wifi_remote_submit_pin() {
-    if (g_phase != WIFI_PHASE_PIN) return false;
+    if (phase_now() != WIFI_PHASE_PIN) return false;
     if ((int)strlen(g_pin) < 4) return false;
-    if (g_kind == KIND_LG) {
-        if (!g_ctl) return false;
-        snprintf(g_tx, sizeof(g_tx),
-                 "{\"type\":\"request\",\"id\":\"pin\",\"uri\":\"ssap://pairing/setPin\",\"payload\":{\"pin\":\"%s\"}}",
-                 g_pin);
-        g_pin[0] = 0;
-        ws_send(*g_ctl, g_tx);
-        set_phase(WIFI_PHASE_ALLOW);
-        return true;
+    if (g_ui_kind != KIND_LG && g_ui_kind != KIND_SONY) return false;
+    PinArg a;
+    memset(&a, 0, sizeof(a));
+    a.session = g_ui_session;
+    copy_cap(a.pin, sizeof(a.pin), g_pin);
+    // "Connecting" until the TV answers. The worker sets what comes next.
+    ui_phase(WIFI_PHASE_WAIT);
+    if (!net_post(job_pin, &a, sizeof(a))) {
+        ui_phase(WIFI_PHASE_PIN);
+        return false;
     }
-    if (g_kind != KIND_SONY) return false;
-    uint8_t raw[12];
-    int n = 0;
-    raw[n++] = ':';
-    for (int i = 0; g_pin[i] && n < (int)sizeof(raw); ++i) raw[n++] = (uint8_t)g_pin[i];
-    char auth[24];
-    b64(raw, n, auth, sizeof(auth));
-    char header[40];
-    snprintf(header, sizeof(header), "Basic %s", auth);
-    char url[56];
-    snprintf(url, sizeof(url), "http://%s/sony/accessControl", g_ip);
-    char cookie[180];
-    cookie[0] = 0;
-    int code = http_req(url, true, "application/json",
-                        "{\"method\":\"actRegister\",\"id\":8,\"version\":\"1.0\",\"params\":[{\"clientid\":\"MetaTV:1\",\"nickname\":\"META TV\",\"level\":\"private\"},[{\"function\":\"WOL\",\"value\":\"yes\"}]]}",
-                        "Authorization", header, nullptr, nullptr, nullptr, 0, cookie, sizeof(cookie));
     g_pin[0] = 0;
-    if (cookie[0] && code > 0) {
-        copy_cap(g_secret, sizeof(g_secret), cookie);
-        secret_save('y', g_secret);
-        set_phase(WIFI_PHASE_READY);
-        return true;
-    }
-    set_phase(WIFI_PHASE_PIN);
-    return false;
+    return true;
 }

@@ -3,12 +3,15 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
+#include "net_worker.h"
 #include "wifi_remote.h"
 #include "wifi_store.h"
 
@@ -16,6 +19,11 @@ static constexpr int kTvMax = 6;
 static constexpr int kApMax = 8;
 static constexpr uint32_t kSeekFast = 5000;
 static constexpr uint32_t kSeekMax = 5000;
+// The search is asked twice, because one UDP packet can get lost.
+static constexpr uint32_t kSeekAgain = 1200;
+// Longer than the worst case of one request on the worker.
+static constexpr uint32_t kFetchWait = 4500;
+static constexpr uint32_t kSendWait = 6000;
 
 enum ActKind : uint8_t { ACT_RICK = 1, ACT_CLIP = 2, ACT_ADD = 3, ACT_IR = 4, ACT_CUSTOM = 5, ACT_WIFI = 6 };
 
@@ -27,7 +35,36 @@ struct Tv {
     char loc[120];
     char dial[80];
     bool uuid;
+    bool loc_dial;
 };
+
+// The loop posts these to the network worker and reads the answer from g_done.
+// Only the loop touches g_tv, so the worker gets its own copy of what it needs.
+enum DoneKind : uint8_t { DONE_FETCH = 1, DONE_SEND = 2 };
+
+struct FetchArg {
+    uint32_t tag;
+    uint8_t index;
+    char loc[120];
+};
+
+struct SendArg {
+    uint32_t tag;
+    char url[110];
+    char body[24];
+};
+
+struct NetDone {
+    uint8_t what;
+    uint8_t index;
+    bool ok;
+    uint32_t tag;
+    char name[28];
+    char brand[16];
+    char dial[80];
+};
+
+static_assert(sizeof(FetchArg) <= kNetArgMax && sizeof(SendArg) <= kNetArgMax, "job arg");
 
 struct Ap {
     char ssid[33];
@@ -71,6 +108,12 @@ static uint32_t g_seek_at = 0;
 static uint8_t g_seek_wave = 0;
 static int g_fetch_i = 0;
 static bool g_fetch_arm = false;
+static uint32_t g_fetch_at = 0;
+static uint32_t g_seek_id = 0;
+static uint32_t g_send_id = 0;
+static uint32_t g_send_at = 0;
+static bool g_send_wait = false;
+static QueueHandle_t g_done = nullptr;
 
 static void touch() { g_touch = true; }
 
@@ -232,7 +275,7 @@ static bool looks_useful(const char* st, const char* server, const char* dial) {
     return brand[0] != 0;
 }
 
-static void note_device(const char* ip, const char* loc, const char* server, const char* dial, const char* usn) {
+static void note_device(const char* ip, const char* loc, const char* server, const char* dial, const char* usn, bool is_dial) {
     if (!ip || !ip[0]) return;
     char id[40];
     uuid_of(usn, id, sizeof(id));
@@ -261,7 +304,12 @@ static void note_device(const char* ip, const char* loc, const char* server, con
         copy_cap(g_tv[slot].id, sizeof(g_tv[slot].id), id);
         g_tv[slot].uuid = true;
     }
-    if (loc && loc[0] && !g_tv[slot].loc[0]) copy_cap(g_tv[slot].loc, sizeof(g_tv[slot].loc), loc);
+    // A TV announces several services, each with its own description.
+    // The DIAL one is the description that answers with the app address.
+    if (loc && loc[0] && (!g_tv[slot].loc[0] || (is_dial && !g_tv[slot].loc_dial))) {
+        copy_cap(g_tv[slot].loc, sizeof(g_tv[slot].loc), loc);
+        g_tv[slot].loc_dial = is_dial;
+    }
     if (dial && dial[0] && !g_tv[slot].dial[0]) copy_cap(g_tv[slot].dial, sizeof(g_tv[slot].dial), dial);
 }
 
@@ -269,6 +317,10 @@ static void parse_ssdp(const char* pkt) {
     if (strncmp(pkt, "HTTP/1.1", 8) != 0 && strncmp(pkt, "NOTIFY", 6) != 0) return;
     char loc[120], st[80], server[80], dial[80], usn[80];
     loc[0] = st[0] = server[0] = dial[0] = usn[0] = 0;
+    // A set that is switching off says goodbye with the same headers.
+    hdr_get(pkt, "NTS", st, sizeof(st));
+    if (strstr(st, "byebye")) return;
+    st[0] = 0;
     hdr_get(pkt, "LOCATION", loc, sizeof(loc));
     hdr_get(pkt, "ST", st, sizeof(st));
     if (!st[0]) hdr_get(pkt, "NT", st, sizeof(st));
@@ -282,7 +334,7 @@ static void parse_ssdp(const char* pkt) {
     char ip[16];
     host_of(from, ip, sizeof(ip));
     if (!ip[0]) return;
-    note_device(ip, loc, server, dial, usn);
+    note_device(ip, loc, server, dial, usn, strstr(st, "dial-multiscreen") != nullptr);
 }
 
 static void stop_udp() {
@@ -379,24 +431,77 @@ public:
     }
 };
 
-static void fetch_one(int index) {
-    Tv& tv = g_tv[index];
-    if (!tv.loc[0] || !strncmp(tv.loc, "https://", 8)) return;
+// Runs on the network worker. Reads the description of one TV: its name, its
+// maker, and the address where it opens apps. DIAL puts that address in the
+// Application-URL header of this reply, not in the announcement.
+static void job_fetch(const void* arg) {
+    const FetchArg* a = static_cast<const FetchArg*>(arg);
+    static NetDone d;
+    memset(&d, 0, sizeof(d));
+    d.what = DONE_FETCH;
+    d.tag = a->tag;
+    d.index = a->index;
     memset(&g_xml, 0, sizeof(g_xml));
     HTTPClient http;
     http.setReuse(false);
     http.setConnectTimeout(1200);
     http.setTimeout(1500);
     http.useHTTP10(true);
-    if (!http.begin(tv.loc)) return;
-    if (http.GET() == HTTP_CODE_OK) {
-        XmlFeed feed;
-        http.writeToStream(&feed);
+    if (http.begin(a->loc)) {
+        const char* want[] = {"Application-URL"};
+        http.collectHeaders(want, 1);
+        if (http.GET() == HTTP_CODE_OK) {
+            String app = http.header("Application-URL");
+            if (app.startsWith("http://") && app.length() < sizeof(d.dial)) copy_cap(d.dial, sizeof(d.dial), app.c_str());
+            XmlFeed feed;
+            http.writeToStream(&feed);
+            d.ok = true;
+        }
+        http.end();
     }
-    http.end();
-    if (g_xml.friendly[0]) copy_text(tv.name, sizeof(tv.name), g_xml.friendly);
+    if (g_xml.friendly[0]) copy_text(d.name, sizeof(d.name), g_xml.friendly);
+    guess_brand(d.brand, sizeof(d.brand), g_xml.friendly, g_xml.maker, g_xml.model);
+    if (g_done) xQueueSend(g_done, &d, 0);
+}
+
+// Runs on the network worker. Asks the TV to open YouTube.
+static void job_send(const void* arg) {
+    const SendArg* a = static_cast<const SendArg*>(arg);
+    static NetDone d;
+    memset(&d, 0, sizeof(d));
+    d.what = DONE_SEND;
+    d.tag = a->tag;
+    HTTPClient http;
+    http.setReuse(false);
+    http.setConnectTimeout(1500);
+    http.setTimeout(2000);
+    if (http.begin(a->url)) {
+        http.addHeader("Content-Type", "text/plain");
+        http.addHeader("Origin", "https://www.youtube.com");
+        int code = http.POST((uint8_t*)a->body, strlen(a->body));
+        http.end();
+        d.ok = code == HTTP_CODE_OK || code == HTTP_CODE_CREATED;
+    }
+    if (g_done) xQueueSend(g_done, &d, 0);
+}
+
+static bool post_fetch(int index) {
+    const Tv& tv = g_tv[index];
+    if (!g_done || !tv.loc[0] || !strncmp(tv.loc, "https://", 8)) return false;
+    FetchArg a;
+    memset(&a, 0, sizeof(a));
+    a.tag = g_seek_id;
+    a.index = (uint8_t)index;
+    copy_cap(a.loc, sizeof(a.loc), tv.loc);
+    return net_post(job_fetch, &a, sizeof(a));
+}
+
+static void merge_fetch(const NetDone& d) {
+    Tv& tv = g_tv[d.index];
+    if (d.name[0]) copy_cap(tv.name, sizeof(tv.name), d.name);
+    if (d.dial[0] && !tv.dial[0]) copy_cap(tv.dial, sizeof(tv.dial), d.dial);
     char brand[16];
-    guess_brand(brand, sizeof(brand), g_xml.friendly, g_xml.maker, g_xml.model);
+    copy_cap(brand, sizeof(brand), d.brand);
     if (!brand[0]) guess_brand(brand, sizeof(brand), tv.brand, tv.name, "");
     if (brand[0]) copy_cap(tv.brand, sizeof(tv.brand), brand);
     if (!tv.name[0] && tv.brand[0]) copy_cap(tv.name, sizeof(tv.name), tv.brand);
@@ -417,7 +522,7 @@ static void show_results() {
     g_chosen = 0;
     if (g_tv_n <= 0) {
         g_view = CAST_EMPTY;
-        detail("Same Wi-Fi as the TV");
+        detail("Mesma rede Wi-Fi da TV");
     } else {
         g_view = CAST_LIST;
         char buf[24];
@@ -428,18 +533,46 @@ static void show_results() {
     touch();
 }
 
+// The standard question of the local network: "which screens are here?".
+// It goes to the SSDP group address only. TVs answer to this device, and no
+// other address is tried.
+static void ask_ssdp() {
+    if (!g_udp_on) return;
+    static const char* kinds[] = {
+        "urn:dial-multiscreen-org:service:dial:1",
+        "urn:schemas-upnp-org:device:MediaRenderer:1",
+        "roku:ecp",
+    };
+    for (int i = 0; i < 3; ++i) {
+        char pkt[160];
+        int n = snprintf(pkt, sizeof(pkt),
+                         "M-SEARCH * HTTP/1.1\r\n"
+                         "HOST: 239.255.255.250:1900\r\n"
+                         "MAN: \"ssdp:discover\"\r\n"
+                         "MX: 1\r\n"
+                         "ST: %s\r\n\r\n",
+                         kinds[i]);
+        if (n <= 0 || n >= (int)sizeof(pkt)) continue;
+        if (!g_udp.beginPacket(IPAddress(239, 255, 255, 250), 1900)) continue;
+        g_udp.write((const uint8_t*)pkt, n);
+        g_udp.endPacket();
+    }
+}
+
 static void start_seek() {
     stop_udp();
     memset(g_tv, 0, sizeof(g_tv));
     g_tv_n = 0;
     g_fetch_i = 0;
     g_fetch_arm = false;
+    ++g_seek_id;
     g_udp_on = g_udp.beginMulticast(IPAddress(239, 255, 255, 250), 1900) != 0;
     if (!g_udp_on) g_udp_on = g_udp.begin(1900) != 0;
+    ask_ssdp();
     g_seek_at = millis();
     g_seek_wave = 1;
     g_view = CAST_SEEK;
-    detail("Searching");
+    detail("Procurando TVs");
     touch();
 }
 
@@ -457,19 +590,19 @@ static void start_join() {
 
 static void fill_acts() {
     g_act_n = 0;
-    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Wi-Fi Remote");
+    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Controle Wi-Fi");
     g_act[g_act_n].kind = ACT_WIFI;
     g_act[g_act_n].link = 0;
     ++g_act_n;
-    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Rickroll Attack");
+    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Rickroll");
     g_act[g_act_n].kind = ACT_RICK;
     g_act[g_act_n].link = 0;
     ++g_act_n;
-    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "YouTube Attack");
+    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Enviar vídeo");
     g_act[g_act_n].kind = ACT_CUSTOM;
     g_act[g_act_n].link = 0;
     ++g_act_n;
-    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "IR remote");
+    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Controle IR");
     g_act[g_act_n].kind = ACT_IR;
     g_act[g_act_n].link = 0;
     ++g_act_n;
@@ -487,7 +620,7 @@ static void fill_links() {
         g_act[g_act_n].link = (uint8_t)i;
         ++g_act_n;
     }
-    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Add link");
+    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Adicionar link");
     g_act[g_act_n].kind = ACT_ADD;
     g_act[g_act_n].link = 0;
     ++g_act_n;
@@ -498,7 +631,7 @@ static void open_links() {
     fill_links();
     g_sel = 0;
     g_view = CAST_LINKS;
-    detail(clip_count() > 0 ? "" : "No videos yet");
+    detail(clip_count() > 0 ? "" : "Nenhum vídeo ainda");
     touch();
 }
 
@@ -551,16 +684,17 @@ static bool send_youtube(const char* video_url) {
     body[0] = 0;
     char id[20];
     if (video_url && youtube_id(video_url, id, sizeof(id))) snprintf(body, sizeof(body), "v=%s", id);
-    HTTPClient http;
-    http.setReuse(false);
-    http.setConnectTimeout(1500);
-    http.setTimeout(2000);
-    if (!http.begin(url)) return false;
-    http.addHeader("Content-Type", "text/plain");
-    http.addHeader("Origin", "https://www.youtube.com");
-    int code = http.POST((uint8_t*)body, strlen(body));
-    http.end();
-    return code == HTTP_CODE_OK || code == HTTP_CODE_CREATED;
+    // The request runs on the network worker. cast_poll shows the answer.
+    if (!g_done) return false;
+    SendArg a;
+    memset(&a, 0, sizeof(a));
+    a.tag = ++g_send_id;
+    copy_cap(a.url, sizeof(a.url), url);
+    copy_cap(a.body, sizeof(a.body), body);
+    if (!net_post(job_send, &a, sizeof(a))) return false;
+    g_send_at = millis();
+    g_send_wait = true;
+    return true;
 }
 
 static void open_tv(int index) {
@@ -625,25 +759,25 @@ static void take_scan() {
         g_scanning = true;
         if (WiFi.scanNetworks(true) == WIFI_SCAN_FAILED) {
             g_scanning = false;
-            detail("No networks");
+            detail("Nenhuma rede");
         } else {
-            detail("Scanning");
+            detail("Procurando redes");
         }
         touch();
         return;
     }
     sort_aps();
     g_scanning = false;
-    if (g_ap_n == 0) detail("No networks");
-    else if (g_ap[0].known) detail("Saved. Press OK");
-    else detail("Pick a network");
+    if (g_ap_n == 0) detail("Nenhuma rede");
+    else if (g_ap[0].known) detail("Rede salva. Aperte OK");
+    else detail("Escolha uma rede");
     touch();
 }
 
 static void poll_seek() {
     if (!g_udp_on && g_seek_wave < 3) {
         g_view = CAST_EMPTY;
-        detail("Radio is off");
+        detail("Wi-Fi desligado");
         touch();
         return;
     }
@@ -660,6 +794,10 @@ static void poll_seek() {
         parse_ssdp(buf);
     }
     uint32_t gone = millis() - g_seek_at;
+    if (g_seek_wave == 1 && gone > kSeekAgain) {
+        g_seek_wave = 2;
+        ask_ssdp();
+    }
     if ((g_tv_n > 0 && gone > kSeekFast) || gone > kSeekMax) {
         stop_udp();
         g_seek_wave = 3;
@@ -667,10 +805,10 @@ static void poll_seek() {
         g_fetch_arm = false;
         if (g_tv_n <= 0) {
             g_view = CAST_EMPTY;
-            detail("Same Wi-Fi as the TV");
+            detail("Mesma rede Wi-Fi da TV");
         } else {
             char line[28];
-            snprintf(line, sizeof(line), "Reading 1/%d", g_tv_n);
+            snprintf(line, sizeof(line), "Lendo 1 de %d", g_tv_n);
             detail(line);
         }
         touch();
@@ -697,16 +835,19 @@ void cast_ask_wifi() {
     g_scanning = true;
     if (WiFi.scanNetworks(true) == WIFI_SCAN_FAILED) {
         g_scanning = false;
-        detail("No networks");
+        detail("Nenhuma rede");
         touch();
         return;
     }
-    detail("Scanning");
+    detail("Procurando redes");
     touch();
 }
 
 void cast_enter() {
     g_on = true;
+    if (!g_done) g_done = xQueueCreate(3, sizeof(NetDone));
+    else xQueueReset(g_done);
+    g_send_wait = false;
     WiFi.persistent(false);
     WiFi.setSleep(WIFI_PS_NONE);
     g_ssid[0] = 0;
@@ -729,8 +870,37 @@ void cast_leave() {
     delay(40);
 }
 
+static void fetch_next() {
+    g_fetch_arm = false;
+    ++g_fetch_i;
+    if (g_fetch_i >= g_tv_n) show_results();
+}
+
+// Answers from the network worker. One that belongs to a search or a send the
+// user already left carries an old tag, and is dropped.
+static void take_done() {
+    if (!g_done) return;
+    NetDone d;
+    while (xQueueReceive(g_done, &d, 0) == pdTRUE) {
+        if (d.what == DONE_FETCH) {
+            if (g_view != CAST_SEEK || !g_fetch_arm || d.tag != g_seek_id || d.index != g_fetch_i) continue;
+            if (d.index < g_tv_n) merge_fetch(d);
+            fetch_next();
+        } else if (d.what == DONE_SEND) {
+            if (!g_send_wait || d.tag != g_send_id) continue;
+            g_send_wait = false;
+            if (g_view == CAST_SENT) detail(d.ok ? "Vídeo enviado" : "A TV não abriu");
+        }
+    }
+    if (g_send_wait && millis() - g_send_at > kSendWait) {
+        g_send_wait = false;
+        if (g_view == CAST_SENT) detail("A TV não abriu");
+    }
+}
+
 void cast_poll() {
     if (!g_on) return;
+    take_done();
     if (g_view == CAST_PAD) {
         if (wifi_remote_poll()) touch();
         return;
@@ -747,7 +917,7 @@ void cast_poll() {
         }
         if (millis() - g_join_at > 15000) {
             g_view = CAST_FAIL;
-            detail("No reply");
+            detail("Sem resposta");
             touch();
         }
         return;
@@ -757,15 +927,18 @@ void cast_poll() {
         if (g_view == CAST_SEEK && g_seek_wave >= 3 && g_tv_n > 0) {
             if (!g_fetch_arm) {
                 char buf[28];
-                snprintf(buf, sizeof(buf), "Reading %d/%d", g_fetch_i + 1, g_tv_n);
+                snprintf(buf, sizeof(buf), "Lendo %d de %d", g_fetch_i + 1, g_tv_n);
                 detail(buf);
-                g_fetch_arm = true;
+                // The worker reads this TV. take_done moves on to the next one.
+                if (post_fetch(g_fetch_i)) {
+                    g_fetch_arm = true;
+                    g_fetch_at = millis();
+                } else {
+                    fetch_next();
+                }
                 return;
             }
-            fetch_one(g_fetch_i);
-            g_fetch_arm = false;
-            ++g_fetch_i;
-            if (g_fetch_i >= g_tv_n) show_results();
+            if (millis() - g_fetch_at > kFetchWait) fetch_next();
         }
     }
 }
@@ -815,7 +988,7 @@ void cast_row(int index, CastRow* out) {
     if (g_view == CAST_NETS) {
         if (index < 0 || index >= g_ap_n) return;
         copy_cap(out->title, sizeof(out->title), g_ap[index].ssid);
-        if (g_ap[index].known) copy_cap(out->sub, sizeof(out->sub), "saved");
+        if (g_ap[index].known) copy_cap(out->sub, sizeof(out->sub), "salva");
         return;
     }
     if (g_view == CAST_LIST) {
@@ -945,7 +1118,7 @@ bool cast_arm_drop() {
     if (g_view != CAST_LINKS || g_sel < 0 || g_sel >= g_act_n) return false;
     if (g_act[g_sel].kind != ACT_CLIP) return false;
     g_confirm = true;
-    detail("Remove this video?");
+    detail("Apagar este vídeo?");
     touch();
     return true;
 }
@@ -969,7 +1142,7 @@ bool cast_drop() {
     if (stay >= g_act_n) stay = g_act_n - 1;
     if (stay < 0) stay = 0;
     g_sel = stay;
-    detail(clip_count() > 0 ? "" : "No videos yet");
+    detail(clip_count() > 0 ? "" : "Nenhum vídeo ainda");
     touch();
     return true;
 }
@@ -1036,9 +1209,10 @@ static void send_act() {
         char name[24];
         if (clip_at(g_act[g_sel].link, name, sizeof(name), stored, sizeof(stored))) url = stored;
     } else return;
-    bool ok = send_youtube(url);
+    g_send_wait = false;
+    bool queued = send_youtube(url);
     g_view = CAST_SENT;
-    detail(ok ? "Video sent" : "TV did not open");
+    detail(queued ? "Enviando" : "A TV não abriu");
     touch();
 }
 
@@ -1054,7 +1228,7 @@ CastResult cast_accept() {
         if (!g_field[0]) return CAST_STAY;
         char id[16];
         if (!youtube_id(g_field, id, sizeof(id))) {
-            detail("Not a video id");
+            detail("Link inválido");
             return CAST_STAY;
         }
         copy_cap(g_draft, sizeof(g_draft), g_field);
@@ -1069,7 +1243,7 @@ CastResult cast_accept() {
         return CAST_STAY;
     }
     if (g_view == CAST_LABEL) {
-        const char* name = g_field[0] ? g_field : "Video";
+        const char* name = g_field[0] ? g_field : "Vídeo";
         int edited = g_edit;
         bool ok = edited >= 0 ? clip_set(edited, name, g_draft) : clip_add(name, g_draft);
         g_edit = -1;
@@ -1077,7 +1251,7 @@ CastResult cast_accept() {
         g_draft[0] = 0;
         if (!ok) {
             open_links();
-            detail(edited >= 0 ? "Not saved" : "List full");
+            detail(edited >= 0 ? "Não salvou" : "Lista cheia");
             touch();
             return CAST_STAY;
         }

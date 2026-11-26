@@ -15,24 +15,32 @@
 #include "storage_manager.h"
 #include "wifi_remote.h"
 
+// DEATH TV. The remote comes first: the device opens on the pad of the last
+// TV it drove. Everything else sits behind four tabs at the bottom.
+//   1 Controle   2 Buscar   3 Rede   4 Mais        Tab goes to the next one.
+// On the pad the Cardputer keys are the TV keys. There is no focus to move.
+// Screen text is Portuguese, so the fonts are the ones that carry accents.
+
+static const char kName[] = "DEATH TV";
+static const char kVersion[] = "1.1.0";
+
 enum Screen : uint8_t {
     SCR_BOOT = 0,
     SCR_REGION,
-    SCR_HOME,
-    SCR_SWEEP,
-    SCR_POWER,
     SCR_REMOTE,
+    SCR_SWEEP,
+    SCR_NET,
+    SCR_MORE,
+    SCR_POWER,
     SCR_NAME,
     SCR_FAVS,
     SCR_BRANDS,
     SCR_SD,
     SCR_SIGS,
     SCR_HELP,
-    SCR_NET,
 };
 
-static constexpr int kHomeN = 6;
-static bool net_bare = false;
+enum Tab : uint8_t { TAB_REMOTE = 0, TAB_SWEEP, TAB_BLAST, TAB_NET, TAB_MORE, TAB_COUNT };
 
 struct Input {
     bool edge;
@@ -53,12 +61,20 @@ struct Input {
     bool esc;
 };
 
-static M5Canvas canvas(&M5Cardputer.Display);
+// 6x12 and a bold 8x16, both with the Latin accents. Font0 is for codes.
+static const lgfx::IFont* const F_S = &fonts::efontJA_12;
+static const lgfx::IFont* const F_L = &fonts::efontJA_16_b;
+static const lgfx::IFont* const F_C = &fonts::Font0;
+
+// No parent here: M5Cardputer.Display is a reference inside another global,
+// and it may not be bound yet while this file's statics are built. The
+// sprite is pushed to the display by name in paint_end().
+static M5Canvas canvas;
 static bool canvas_ok = false;
 static bool dirty = true;
 static Screen screen = SCR_BOOT;
 static int help_top = 0;
-static int home_sel = 0;
+static int more_sel = 0;
 static int list_sel = 0;
 static int sweep_i = -1;
 static bool auto_on = false;
@@ -66,31 +82,34 @@ static uint32_t auto_at = 0;
 static int last_shot = -1;
 static uint32_t shot_at = 0;
 static int probe = KEY_MUTE;
-static int pad_i = 0;
-static bool pad_ir = false;
-static int blast_sel = 0;
-static int blast_arm = 0;
+static int lit_key = -1;
+static uint32_t lit_at = 0;
 static bool blast_on = false;
 static int blast_i = 0;
 static int blast_n = 0;
-static int blast_idx[160];
-static char blast_log[6][20];
-static int blast_log_n = 0;
+// Catalog index, or kBlastTbg | TV-B-Gone index.
+static constexpr uint16_t kBlastTbg = 0x8000;
+static uint16_t blast_idx[kBrandCount + 300];
+static uint32_t blast_at = 0;
+static char blast_code[20] = "";
 static uint32_t boot_at = 0;
-static bool region_from_home = false;
+static bool first_run = false;
 
-static const char* kRegionName[] = {"Europe", "Asia", "Americas", "Japan", "Oceania", "All"};
-static const uint8_t kRegionBit[] = {1, 2, 4, 8, 16, 31};
+static const char* const kTabName[TAB_COUNT] = {"Controle", "Buscar", "BF", "Rede", "Mais"};
+// Brasil first: the catalog, the sweep and the power blast put the
+// Brazilian brands in front in every region (see kBrazil).
+static const char* const kRegionName[] = {"Brasil", "Américas", "Europa", "Ásia", "Japão", "Oceania", "Todas"};
+static const uint8_t kRegionBit[] = {kRegionBrazil, 4, 1, 2, 8, 16, kRegionAll};
+static constexpr int kRegionN = 7;
 
 static uint32_t auto_gap() { return 450; }
-static int rem_brand = 0;
+static int rem_brand = -1;
 static int rem_fav = -1;
-static Screen back_to = SCR_HOME;
 static Screen name_back = SCR_REMOTE;
 static char name_buf[kFavName] = "";
 static int batt = -1;
 static uint32_t batt_at = 0;
-static char note[28] = "";
+static char note[32] = "";
 static uint32_t note_until = 0;
 static char held[8];
 static int held_n = 0;
@@ -108,7 +127,7 @@ static char file_path[kFileMax][64];
 static char file_name[kFileMax][22];
 static int file_n = 0;
 
-static uint16_t C_BG, C_CARD, C_INK, C_DIM, C_AMBER, C_CYAN, C_LINE, C_POWER;
+static uint16_t C_BG, C_CARD, C_LINE, C_INK, C_DIM, C_ACC, C_RED;
 
 static void blip(int hz, int ms) {
     if (!storage_sound()) return;
@@ -125,8 +144,9 @@ static void set_note(const char* text) {
 }
 
 static int battery() {
-    if (millis() - batt_at > 4000) {
-        batt_at = millis();
+    // Read on the first call too, so the bar does not open with "--".
+    if (batt_at == 0 || millis() - batt_at > 4000) {
+        batt_at = millis() | 1;
         int value = M5.Power.getBatteryLevel();
         int next = (value < 0 || value > 100) ? -1 : value;
         if (next != batt) dirty = true;
@@ -135,24 +155,21 @@ static int battery() {
     return batt;
 }
 
-static void paint_begin() {
-    if (canvas_ok) {
-        canvas.fillSprite(C_BG);
-        canvas.setTextDatum(textdatum_t::top_left);
-        canvas.setTextSize(1);
-    } else {
-        M5Cardputer.Display.fillScreen(C_BG);
-        M5Cardputer.Display.setTextDatum(textdatum_t::top_left);
-        M5Cardputer.Display.setTextSize(1);
-    }
-}
-
-static void paint_end() {
-    if (canvas_ok) canvas.pushSprite(0, 0);
-}
+// ---- Drawing ----
 
 static lgfx::LovyanGFX* gfx() {
     return canvas_ok ? static_cast<lgfx::LovyanGFX*>(&canvas) : static_cast<lgfx::LovyanGFX*>(&M5Cardputer.Display);
+}
+
+static void paint_begin() {
+    lgfx::LovyanGFX* g = gfx();
+    g->fillScreen(C_BG);
+    g->setTextDatum(textdatum_t::top_left);
+    g->setTextSize(1);
+}
+
+static void paint_end() {
+    if (canvas_ok) canvas.pushSprite(&M5Cardputer.Display, 0, 0);
 }
 
 static void text_at(const char* str, int x, int y, uint16_t color, const lgfx::IFont* font) {
@@ -161,6 +178,15 @@ static void text_at(const char* str, int x, int y, uint16_t color, const lgfx::I
     g->setTextColor(color);
     g->setTextDatum(textdatum_t::top_left);
     g->drawString(str, x, y);
+}
+
+static void text_right(const char* str, int x, int y, uint16_t color, const lgfx::IFont* font) {
+    lgfx::LovyanGFX* g = gfx();
+    g->setFont(font);
+    g->setTextColor(color);
+    g->setTextDatum(textdatum_t::top_right);
+    g->drawString(str, x, y);
+    g->setTextDatum(textdatum_t::top_left);
 }
 
 static void text_center(const char* str, int x, int y, uint16_t color, const lgfx::IFont* font) {
@@ -172,87 +198,81 @@ static void text_center(const char* str, int x, int y, uint16_t color, const lgf
     g->setTextDatum(textdatum_t::top_left);
 }
 
-static void fill_ellipse(int x, int y, int rx, int ry, uint16_t color) {
-    if (canvas_ok) canvas.fillEllipse(x, y, rx, ry, color);
-    else M5Cardputer.Display.fillEllipse(x, y, rx, ry, color);
+static int text_w(const char* str, const lgfx::IFont* font) {
+    lgfx::LovyanGFX* g = gfx();
+    g->setFont(font);
+    return (int)g->textWidth(str);
 }
 
-static void draw_ellipse(int x, int y, int rx, int ry, uint16_t color) {
-    if (canvas_ok) canvas.drawEllipse(x, y, rx, ry, color);
-    else M5Cardputer.Display.drawEllipse(x, y, rx, ry, color);
-}
-
-static void fill_r(int x, int y, int w, int h, int r, uint16_t color) {
-    if (canvas_ok) canvas.fillRoundRect(x, y, w, h, r, color);
-    else M5Cardputer.Display.fillRoundRect(x, y, w, h, r, color);
-}
-
-static void draw_r(int x, int y, int w, int h, int r, uint16_t color) {
-    if (canvas_ok) canvas.drawRoundRect(x, y, w, h, r, color);
-    else M5Cardputer.Display.drawRoundRect(x, y, w, h, r, color);
-}
-
-static void hline(int x, int y, int w, uint16_t color) {
-    if (canvas_ok) canvas.drawFastHLine(x, y, w, color);
-    else M5Cardputer.Display.drawFastHLine(x, y, w, color);
-}
-
-static void vline(int x, int y, int h, uint16_t color) {
-    if (canvas_ok) canvas.drawFastVLine(x, y, h, color);
-    else M5Cardputer.Display.drawFastVLine(x, y, h, color);
-}
-
-static void line(int x0, int y0, int x1, int y1, uint16_t color) {
-    if (canvas_ok) canvas.drawLine(x0, y0, x1, y1, color);
-    else M5Cardputer.Display.drawLine(x0, y0, x1, y1, color);
-}
-
+static void fill_r(int x, int y, int w, int h, int r, uint16_t color) { gfx()->fillRoundRect(x, y, w, h, r, color); }
+static void draw_r(int x, int y, int w, int h, int r, uint16_t color) { gfx()->drawRoundRect(x, y, w, h, r, color); }
+static void hline(int x, int y, int w, uint16_t color) { gfx()->drawFastHLine(x, y, w, color); }
+static void line(int x0, int y0, int x1, int y1, uint16_t color) { gfx()->drawLine(x0, y0, x1, y1, color); }
+static void fill_circle(int x, int y, int r, uint16_t color) { gfx()->fillCircle(x, y, r, color); }
+static void plot(int x, int y, uint16_t color) { gfx()->drawPixel(x, y, color); }
 static void fill_tri(int x0, int y0, int x1, int y1, int x2, int y2, uint16_t color) {
-    if (canvas_ok) canvas.fillTriangle(x0, y0, x1, y1, x2, y2, color);
-    else M5Cardputer.Display.fillTriangle(x0, y0, x1, y1, x2, y2, color);
+    gfx()->fillTriangle(x0, y0, x1, y1, x2, y2, color);
 }
 
-static void plot(int x, int y, uint16_t color) {
-    if (canvas_ok) canvas.drawPixel(x, y, color);
-    else M5Cardputer.Display.drawPixel(x, y, color);
-}
-
-static void brackets(int x, int y, int w, int h, uint16_t color) {
-    const int a = 8;
-    hline(x, y, a, color);
-    vline(x, y, a, color);
-    hline(x + w - a, y, a, color);
-    vline(x + w - 1, y, a, color);
-    hline(x, y + h - 1, a, color);
-    vline(x, y + h - a, a, color);
-    hline(x + w - a, y + h - 1, a, color);
-    vline(x + w - 1, y + h - a, a, color);
-}
-
-static void header(const char* mode) {
-    const int a = 6;
-    hline(0, 0, a, C_CYAN);
-    vline(0, 0, a, C_CYAN);
-    hline(234, 0, a, C_CYAN);
-    vline(239, 0, a, C_CYAN);
-    hline(0, 134, a, C_CYAN);
-    vline(0, 129, a, C_CYAN);
-    hline(234, 134, a, C_CYAN);
-    vline(239, 129, a, C_CYAN);
-    text_at("META TV", 8, 2, C_AMBER, &fonts::Font2);
-    if (mode && mode[0]) text_at(mode, 118, 6, C_CYAN, &fonts::Font0);
-    char bat[16];
+// Name on the left, where you are next to it, battery on the right.
+static void top_bar(const char* where) {
+    text_at(kName, 6, 2, C_RED, F_S);
+    if (where && where[0]) text_at(where, 62, 2, C_DIM, F_S);
+    char bat[8];
     int level = battery();
     if (level < 0) snprintf(bat, sizeof(bat), "--");
     else snprintf(bat, sizeof(bat), "%d%%", level);
-    text_at(bat, 204, 6, C_CYAN, &fonts::Font0);
-    hline(0, 20, 240, C_LINE);
+    text_right(bat, 234, 2, C_DIM, F_S);
+    hline(0, 15, 240, C_LINE);
 }
 
-static void footer(const char* hint) {
-    const char* shown = (note[0] && millis() < note_until) ? note : hint;
-    text_at(shown, 8, 124, C_DIM, &fonts::Font0);
+// The five tabs. Each is as wide as its name, and the space left over is
+// shared out evenly. A short message takes their place for a moment.
+static void tab_bar(int active) {
+    hline(0, 118, 240, C_LINE);
+    if (note[0] && millis() < note_until) {
+        fill_r(4, 120, 232, 14, 4, C_INK);
+        text_center(note, 120, 127, C_BG, F_S);
+        return;
+    }
+    lgfx::LovyanGFX* g = gfx();
+    g->setFont(F_S);
+    int w[TAB_COUNT];
+    int sum = 0;
+    for (int i = 0; i < TAB_COUNT; ++i) {
+        w[i] = g->textWidth(kTabName[i]);
+        sum += w[i];
+    }
+    const int pad = (236 - sum) / TAB_COUNT;
+    int x = 2;
+    for (int i = 0; i < TAB_COUNT; ++i) {
+        const int cell = w[i] + pad;
+        bool on = i == active;
+        if (on) fill_r(x, 120, cell - 1, 14, 4, C_ACC);
+        text_center(kTabName[i], x + cell / 2, 127, on ? C_BG : C_DIM, F_S);
+        x += cell;
+    }
 }
+
+// "OK dispara": the key in the accent color, then what it does.
+// Returns the x where the next hint starts.
+static int hint(int x, int y, const char* key, const char* what) {
+    text_at(key, x, y, C_ACC, F_S);
+    x += text_w(key, F_S) + 4;
+    text_at(what, x, y, C_DIM, F_S);
+    return x + text_w(what, F_S) + 10;
+}
+
+static void bar(int x, int y, int w, int h, int pct, uint16_t color) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    fill_r(x, y, w, h, h / 2, C_CARD);
+    int fill = pct * w / 100;
+    if (pct > 0 && fill < h) fill = h;
+    if (fill > 0) fill_r(x, y, fill, h, h / 2, color);
+}
+
+// ---- Keys ----
 
 static bool has_char(const Input& in, char lower) {
     for (int i = 0; i < in.nch; ++i) {
@@ -263,7 +283,125 @@ static bool has_char(const Input& in, char lower) {
     return false;
 }
 
+#ifdef DT_TEST
+// Test build only: a USB serial console that presses keys and dumps the
+// screen, so every screen can be driven from the PC.
+//   k <tokens>   one key press. Tokens: tab enter space del ctrl fn esc,
+//                or single characters (` ; . , / = - and letters/digits).
+//   shot         screen as "SHOT 64800", base64 lines, "END".
+//   st           screen, tab, TV and free heap.
+static Input test_in;
+static bool test_pending = false;
+static char test_line[96];
+static int test_len = 0;
+
+static void test_shot() {
+    if (!canvas_ok) {
+        Serial.println("SHOT 0");
+        return;
+    }
+    const uint8_t* buf = (const uint8_t*)canvas.getBuffer();
+    const size_t n = 240 * 135 * 2;
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    Serial.printf("SHOT %u\n", (unsigned)n);
+    char out[100];
+    int o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = buf[i] << 16 | (i + 1 < n ? buf[i + 1] << 8 : 0) | (i + 2 < n ? buf[i + 2] : 0);
+        out[o++] = b64[(v >> 18) & 63];
+        out[o++] = b64[(v >> 12) & 63];
+        out[o++] = i + 1 < n ? b64[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < n ? b64[v & 63] : '=';
+        if (o >= 96) {
+            out[o] = 0;
+            Serial.println(out);
+            o = 0;
+        }
+    }
+    if (o) {
+        out[o] = 0;
+        Serial.println(out);
+    }
+    Serial.println("END");
+}
+
+static int tab_now();
+static void test_cmd(char* line) {
+    if (!strcmp(line, "shot")) {
+        test_shot();
+        return;
+    }
+    if (!strcmp(line, "st")) {
+        Serial.printf("ST screen=%d tab=%d brand=%d fav=%d heap=%u min=%u note=%s\n", (int)screen, tab_now(), rem_brand,
+                      rem_fav, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), note);
+        return;
+    }
+    if (line[0] == 'k' && line[1] == ' ') {
+        Input& in = test_in;
+        memset(&in, 0, sizeof(in));
+        in.edge = true;
+        held_n = 0;
+        char* save = nullptr;
+        for (char* t = strtok_r(line + 2, " ", &save); t; t = strtok_r(nullptr, " ", &save)) {
+            char c = 0;
+            if (!strcmp(t, "tab")) in.tab = true;
+            else if (!strcmp(t, "enter")) in.enter = true;
+            else if (!strcmp(t, "space")) in.space = true;
+            else if (!strcmp(t, "del")) in.del = true;
+            else if (!strcmp(t, "ctrl")) in.ctrl = true;
+            else if (!strcmp(t, "fn")) in.fn = true;
+            else if (!strcmp(t, "esc")) c = '`';
+            else if (strlen(t) == 1) c = t[0];
+            if (!c) continue;
+            if (c == '`') in.esc = true;
+            if (held_n < 8) held[held_n++] = c;
+            if (in.nch < 6) in.ch[in.nch++] = c;
+            if (c == ';') in.up = true;
+            if (c == ',') in.left = true;
+            if (c == '.') in.down = true;
+            if (c == '/') in.right = true;
+            if (c == '=' || c == '+') in.vol_up = true;
+            if (c == '-' || c == '_') in.vol_down = true;
+        }
+        test_pending = true;
+        Serial.println("OK");
+        return;
+    }
+    Serial.println("ERR");
+}
+
+static void test_serial() {
+    while (Serial.available()) {
+        int c = Serial.read();
+        if (c == '\r') continue;
+        if (c == '\n') {
+            test_line[test_len] = 0;
+            if (test_len) test_cmd(test_line);
+            test_len = 0;
+        } else if (test_len < (int)sizeof(test_line) - 1) {
+            test_line[test_len++] = (char)c;
+        }
+    }
+}
+#endif
+
 static void poll(Input& in) {
+#ifdef DT_TEST
+    static bool release = false;
+    test_serial();
+    if (test_pending) {
+        in = test_in;
+        test_pending = false;
+        release = true;
+        return;
+    }
+    if (release) {
+        release = false;
+        held_n = 0;
+        memset(&in, 0, sizeof(in));
+        return;
+    }
+#endif
     memset(&in, 0, sizeof(in));
     for (int i = 0; i < held_n; ++i) {
         if (held[i] == '=' || held[i] == '+') in.vol_up = true;
@@ -313,6 +451,50 @@ static void go(Screen next) {
     auto_on = false;
 }
 
+// ---- The TV the remote drives ----
+
+static bool tv_chosen() {
+    if (rem_fav >= 0) return storage_at(rem_fav) != nullptr;
+    return rem_brand >= 0 && rem_brand < kBrandCount;
+}
+
+static void use_catalog(int index) {
+    if (index < 0 || index >= kBrandCount) return;
+    rem_brand = index;
+    rem_fav = -1;
+    storage_set_last(1, (uint8_t)index);
+}
+
+static void use_fav(int index) {
+    const Favorite* fav = storage_at(index);
+    if (!fav) return;
+    rem_fav = index;
+    rem_brand = fav->kind == FAV_CATALOG ? fav->catalog : -1;
+    storage_set_last(2, (uint8_t)index);
+}
+
+static void forget_tv() {
+    rem_brand = -1;
+    rem_fav = -1;
+    storage_set_last(0, 0);
+}
+
+static void load_last_tv() {
+    rem_brand = -1;
+    rem_fav = -1;
+    uint8_t kind = storage_last_kind();
+    uint8_t index = storage_last_index();
+    if (kind == 1 && index < kBrandCount) {
+        rem_brand = index;
+    } else if (kind == 2 && index < storage_count()) {
+        const Favorite* fav = storage_at(index);
+        if (fav) {
+            rem_fav = index;
+            rem_brand = fav->kind == FAV_CATALOG ? fav->catalog : -1;
+        }
+    }
+}
+
 static const IrKey* remote_key(int id) {
     if (id < 0 || id >= KEY_COUNT) return nullptr;
     if (rem_fav >= 0) {
@@ -332,10 +514,10 @@ static const IrKey* remote_key(int id) {
 static const char* remote_title() {
     if (rem_fav >= 0) {
         const Favorite* fav = storage_at(rem_fav);
-        return fav ? fav->name : "Favorite";
+        return fav ? fav->name : "Salvo";
     }
     if (rem_brand >= 0 && rem_brand < kBrandCount) return kBrands[rem_brand].name;
-    return "Remote";
+    return "TV";
 }
 
 static const char* remote_proto() {
@@ -353,171 +535,246 @@ static bool remote_is_raw() {
     return fav && fav->kind == FAV_RAW;
 }
 
-static void focus_key(int key);
+// ---- The pad, shared by the infrared remote and the Wi-Fi remote ----
+
+struct Pad {
+    int key;
+    const char* label;
+    const char* hint;
+    int x, y, w, h;
+};
+
+static const Pad kPad[] = {
+    {KEY_POWER, "Liga", "P", 6, 33, 60, 19},
+    {KEY_MUTE, "Mudo", "M", 6, 54, 60, 19},
+    {KEY_SOURCE, "Fonte", "F", 6, 75, 60, 19},
+    {KEY_MENU, "Menu", "H", 6, 96, 60, 19},
+    {KEY_VOL_UP, "Vol+", "=", 174, 33, 60, 19},
+    {KEY_VOL_DOWN, "Vol-", "-", 174, 54, 60, 19},
+    {KEY_CH_UP, "Canal+", "N", 174, 75, 60, 19},
+    {KEY_CH_DOWN, "Canal-", "B", 174, 96, 60, 19},
+    {KEY_BACK, "Voltar", "X", 88, 96, 64, 19},
+};
+static constexpr int kPadN = (int)(sizeof(kPad) / sizeof(kPad[0]));
+
+static void press(int key) {
+    lit_key = key;
+    lit_at = millis();
+    dirty = true;
+}
+
+static bool lit(int key) { return key == lit_key && millis() - lit_at < 170; }
+
+// Which TV key the pressed Cardputer key stands for, or -1.
+static int pad_key(const Input& in) {
+    if (in.up) return KEY_UP;
+    if (in.down) return KEY_DOWN;
+    if (in.left) return KEY_LEFT;
+    if (in.right) return KEY_RIGHT;
+    if (in.enter) return KEY_OK;
+    if (has_char(in, 'p')) return KEY_POWER;
+    if (has_char(in, 'm')) return KEY_MUTE;
+    if (has_char(in, 'f')) return KEY_SOURCE;
+    if (has_char(in, 'h')) return KEY_MENU;
+    if (has_char(in, 'x')) return KEY_BACK;
+    if (has_char(in, 'n')) return KEY_CH_UP;
+    if (has_char(in, 'b')) return KEY_CH_DOWN;
+    return -1;
+}
+
+static void draw_pad() {
+    for (int i = 0; i < kPadN; ++i) {
+        const Pad& p = kPad[i];
+        bool on = lit(p.key);
+        bool power = p.key == KEY_POWER;
+        uint16_t fill = on ? C_INK : (power ? C_RED : C_CARD);
+        fill_r(p.x, p.y, p.w, p.h, 4, fill);
+        text_at(p.label, p.x + 5, p.y + 3, on ? C_BG : C_INK, F_S);
+        text_right(p.hint, p.x + p.w - 5, p.y + 3, on ? C_BG : (power ? C_INK : C_DIM), F_S);
+    }
+    const int cx = 120;
+    const int cy = 63;
+    fill_circle(cx, cy, 30, C_CARD);
+    fill_tri(cx, cy - 26, cx - 7, cy - 16, cx + 7, cy - 16, lit(KEY_UP) ? C_ACC : C_INK);
+    fill_tri(cx, cy + 26, cx - 7, cy + 16, cx + 7, cy + 16, lit(KEY_DOWN) ? C_ACC : C_INK);
+    fill_tri(cx - 26, cy, cx - 16, cy - 7, cx - 16, cy + 7, lit(KEY_LEFT) ? C_ACC : C_INK);
+    fill_tri(cx + 26, cy, cx + 16, cy - 7, cx + 16, cy + 7, lit(KEY_RIGHT) ? C_ACC : C_INK);
+    fill_circle(cx, cy, 11, lit(KEY_OK) ? C_INK : C_ACC);
+    text_center("OK", cx, cy, C_BG, F_S);
+}
+
+// A message in the place of the pad: two lines and what to press.
+static void draw_panel(const char* title, const char* line1, const char* line2, uint16_t title_color) {
+    fill_r(6, 33, 228, 82, 6, C_CARD);
+    text_center(title, 120, 50, title_color, F_L);
+    if (line1 && line1[0]) text_center(line1, 120, 74, C_INK, F_S);
+    if (line2 && line2[0]) text_center(line2, 120, 92, C_DIM, F_S);
+}
 
 static void send_id(int id) {
-    focus_key(id);
+    press(id);
     const IrKey* key = remote_key(id);
     if (!key || key->proto == PROTO_NONE) {
-        set_note("No code");
+        set_note("Sem código para esta tecla");
         blip(220, 30);
         return;
     }
     ir_send(*key);
     blip(1700, 16);
-    dirty = true;
 }
 
 static void open_catalog(int index) {
-    back_to = screen;
-    rem_brand = index;
-    rem_fav = -1;
-    pad_i = 0;
+    use_catalog(index);
     go(SCR_REMOTE);
 }
 
 static void open_fav(int index) {
-    const Favorite* fav = storage_at(index);
-    if (!fav) return;
-    back_to = SCR_FAVS;
-    rem_fav = index;
-    rem_brand = fav->kind == FAV_CATALOG ? fav->catalog : -1;
-    pad_i = fav->kind == FAV_RAW ? 6 : 0;
+    use_fav(index);
     go(SCR_REMOTE);
 }
 
-static void icon_ring(int cx, int cy, int r, int gap0, int gap1, uint16_t color) {
-    for (int d = 0; d < 360; d += 3) {
-        if (d > gap0 && d < gap1) continue;
-        float rad = d * 0.0174533f;
-        plot(cx + (int)lroundf(cosf(rad) * r), cy + (int)lroundf(sinf(rad) * r), color);
-    }
-}
-
-static void draw_home_icon(int id, int cx, int cy, bool big, uint16_t color) {
-    if (id == 0) {
-        int r = big ? 9 : 6;
-        draw_ellipse(cx - 2, cy - 2, r, r, color);
-        if (big) draw_ellipse(cx - 2, cy - 2, r - 1, r - 1, color);
-        line(cx + r / 2, cy + r / 2, cx + r + 4, cy + r + 4, color);
-        if (big) line(cx + r / 2 + 1, cy + r / 2, cx + r + 5, cy + r + 4, color);
-    } else if (id == 1) {
-        int r = big ? 12 : 7;
-        icon_ring(cx, cy + 1, r, 255, 285, color);
-        if (big) icon_ring(cx, cy + 1, r - 1, 255, 285, color);
-        int stem = big ? 13 : 8;
-        vline(cx, cy - r, stem, color);
-        if (big) vline(cx - 1, cy - r, stem, color);
-    } else if (id == 2) {
-        int r = big ? 12 : 7;
-        int ox[5], oy[5], ix[5], iy[5];
-        for (int i = 0; i < 5; ++i) {
-            float a = -1.5708f + i * 1.25664f;
-            float b = a + 0.62832f;
-            ox[i] = cx + (int)lroundf(cosf(a) * r);
-            oy[i] = cy + (int)lroundf(sinf(a) * r);
-            ix[i] = cx + (int)lroundf(cosf(b) * (r * 0.42f));
-            iy[i] = cy + (int)lroundf(sinf(b) * (r * 0.42f));
-        }
-        for (int i = 0; i < 5; ++i) {
-            int n = (i + 1) % 5;
-            fill_tri(ox[i], oy[i], ix[i], iy[i], cx, cy, color);
-            fill_tri(ix[i], iy[i], ox[n], oy[n], cx, cy, color);
-        }
-    } else if (id == 3) {
-        int w = big ? 16 : 10;
-        int h = big ? 28 : 18;
-        int x = cx - w / 2;
-        int y = cy - h / 2 + 1;
-        draw_r(x, y, w, h, 3, color);
-        fill_ellipse(cx, y + (big ? 5 : 3), big ? 2 : 1, big ? 2 : 1, color);
-        int m = cy + (big ? 3 : 2);
-        int arm = big ? 4 : 2;
-        hline(cx - arm, m, arm * 2 + 1, color);
-        vline(cx, m - arm, arm * 2 + 1, color);
-    } else if (id == 5) {
-        int base = cy + (big ? 6 : 4);
-        fill_ellipse(cx, base, big ? 2 : 1, big ? 2 : 1, color);
-        for (int arc = 1; arc <= 3; ++arc) {
-            int rad = (big ? 5 : 3) * arc;
-            int step = big ? 7 : 12;
-            for (int d = 200; d <= 340; d += step) {
-                float a = d * 0.0174533f;
-                plot(cx + (int)lroundf(cosf(a) * rad), base + (int)lroundf(sinf(a) * rad), color);
-            }
-        }
-    } else {
-        int r = big ? 12 : 7;
-        draw_ellipse(cx, cy, r, r, color);
-        const lgfx::IFont* mark = big ? static_cast<const lgfx::IFont*>(&fonts::Font2)
-                                     : static_cast<const lgfx::IFont*>(&fonts::Font0);
-        text_center("?", cx, cy + 1, color, mark);
-    }
-}
-
-static void draw_home() {
+static void draw_remote() {
     paint_begin();
-    const char* tag = "ALL";
-    switch (storage_region()) {
-        case 1: tag = "EUROPE"; break;
-        case 2: tag = "ASIA"; break;
-        case 4: tag = "AMERICAS"; break;
-        case 8: tag = "JAPAN"; break;
-        case 16: tag = "OCEANIA"; break;
-        default: tag = "ALL"; break;
+    top_bar("");
+    if (!tv_chosen()) {
+        draw_panel("Nenhuma TV ainda", "Buscar acha a TV na sua frente", "Mais tem a lista de marcas", C_INK);
+        text_at("Escolha uma TV", 8, 18, C_DIM, F_S);
+    } else if (remote_is_raw()) {
+        text_at(remote_title(), 8, 18, C_INK, F_S);
+        text_right("IR  sinal bruto", 232, 18, C_DIM, F_S);
+        draw_panel("Sinal gravado", "Este salvo tem um sinal só", "OK envia", C_ACC);
+    } else {
+        text_at(remote_title(), 8, 18, C_INK, F_S);
+        char how[24];
+        snprintf(how, sizeof(how), "IR  %s", remote_proto());
+        text_right(how, 232, 18, C_DIM, F_S);
+        draw_pad();
     }
-    header(tag);
-    static const char* title[] = {"NETWORK", "SEARCH", "ON / OFF", "FAVORITES", "CONTROLS", "HELP"};
-    static const char* sub[] = {"TVS IN LOCAL NET", "FIND THE SET", "BRUTE FORCE", "SAVED SETS", "BY BRAND", "HOW TO HUNT"};
-    static const char* side[] = {"NET", "SEARCH", "ON/OFF", "SAVED", "BRANDS", "HELP"};
-    static const int icon[] = {5, 0, 1, 2, 3, 4};
-    int prev = (home_sel + kHomeN - 1) % kHomeN;
-    int next = (home_sel + 1) % kHomeN;
-
-    fill_r(4, 36, 46, 70, 4, C_CARD);
-    draw_r(4, 36, 46, 70, 4, C_LINE);
-    draw_home_icon(icon[prev], 27, 64, false, C_DIM);
-    text_center(side[prev], 27, 94, C_DIM, &fonts::Font0);
-
-    fill_r(190, 36, 46, 70, 4, C_CARD);
-    draw_r(190, 36, 46, 70, 4, C_LINE);
-    draw_home_icon(icon[next], 213, 64, false, C_DIM);
-    text_center(side[next], 213, 94, C_DIM, &fonts::Font0);
-
-    fill_r(54, 24, 132, 92, 5, C_CARD);
-    draw_r(54, 24, 132, 92, 5, C_AMBER);
-    brackets(58, 28, 124, 84, C_CYAN);
-    uint16_t ink = home_sel == 2 ? C_POWER : C_AMBER;
-    draw_home_icon(icon[home_sel], 120, 50, true, ink);
-    text_center(title[home_sel], 120, 80, C_INK, &fonts::Font2);
-    text_center(sub[home_sel], 120, 98, ink, &fonts::Font0);
-    static const char* nums[] = {"1", "2", "3", "4", "5", "6"};
-    text_at(nums[home_sel], 64, 32, C_CYAN, &fonts::Font0);
-    footer("< > move   OK   R region");
+    tab_bar(TAB_REMOTE);
     paint_end();
 }
 
-static const char* probe_label() {
-    if (probe == KEY_VOL_UP) return "VOL+";
-    if (probe == KEY_POWER) return "POWER";
-    return "MUTE";
+static void draw_name() {
+    paint_begin();
+    top_bar("Salvar");
+    text_at("Nome nos salvos", 8, 22, C_ACC, F_S);
+    fill_r(8, 42, 224, 26, 4, C_CARD);
+    draw_r(8, 42, 224, 26, 4, C_ACC);
+    char shown[20];
+    snprintf(shown, sizeof(shown), "%s_", name_buf);
+    text_at(shown, 16, 47, C_INK, F_L);
+    text_at(remote_title(), 8, 76, C_DIM, F_S);
+    int x = hint(8, 100, "OK", "salva");
+    hint(x, 100, "`", "cancela");
+    tab_bar(name_back == SCR_SWEEP ? TAB_SWEEP : TAB_REMOTE);
+    paint_end();
 }
 
-static int find_probe(int from, int dir) {
-    if (kBrandCount <= 0) return -1;
-    int i = from;
-    for (int n = 0; n < kBrandCount; ++n) {
-        i = (i + dir + kBrandCount) % kBrandCount;
-        if (storage_region() != 0 && storage_region() != 31 && (kRegion[i] & storage_region()) == 0) continue;
-        if (kBrands[i].key[probe].proto != PROTO_NONE) return i;
+// Three rows and one line of hints. The row in the middle follows the choice.
+static void draw_list(const char* title, int count, const char* (*label)(int), const char* (*sub)(int),
+                      const char* empty, void (*hints)()) {
+    paint_begin();
+    top_bar(title);
+    if (count <= 0) {
+        text_center(empty, 120, 56, C_DIM, F_S);
+    } else {
+        if (list_sel < 0) list_sel = 0;
+        if (list_sel >= count) list_sel = count - 1;
+        const int rows = 3;
+        int start = list_sel - 1;
+        if (start > count - rows) start = count - rows;
+        if (start < 0) start = 0;
+        for (int row = 0; row < rows && start + row < count; ++row) {
+            int i = start + row;
+            int y = 19 + row * 26;
+            bool on = i == list_sel;
+            fill_r(8, y, 224, 24, 4, on ? C_ACC : C_CARD);
+            text_at(label(i), 16, y + 6, on ? C_BG : C_INK, F_S);
+            if (sub) text_right(sub(i), 224, y + 6, on ? C_BG : C_DIM, F_S);
+        }
+        if (count > rows) {
+            int track = rows * 26 - 2;
+            int knob = track * rows / count;
+            if (knob < 8) knob = 8;
+            int y = 19 + (track - knob) * start / (count - rows);
+            fill_r(235, y, 3, knob, 1, C_LINE);
+        }
     }
-    return -1;
+    if (hints) hints();
+    tab_bar(TAB_MORE);
+    paint_end();
+}
+
+// ---- Buscar: fire one brand at a time until the TV reacts ----
+
+static int region_index(uint8_t bits) {
+    if (bits == 31) return kRegionN - 1;  // "every region" before Brasil existed
+    for (int i = 0; i < kRegionN; ++i) if (kRegionBit[i] == bits) return i;
+    return kRegionN - 1;
+}
+
+static const char* region_name() { return kRegionName[region_index(storage_region())]; }
+
+static bool brazilian(int i) {
+    for (int n = 0; n < kBrazilCount; ++n) {
+        if (kBrazil[n] == i) return true;
+    }
+    return false;
 }
 
 static bool in_region(int i) {
+    if (i < 0 || i >= kBrandCount) return false;
     uint8_t want = storage_region();
-    if (want == 0 || want == 31) return true;
-    return i >= 0 && i < kBrandCount && (kRegion[i] & want) != 0;
+    if (want == 0 || want == 31 || want == kRegionAll) return true;
+    if (want == kRegionBrazil) return brazilian(i);
+    return (kRegion[i] & want) != 0;
+}
+
+// Catalog order on screen: the Brazilian list first, then the rest as stored.
+// Saved TVs keep pointing at catalog indexes, so the catalog itself is never
+// reordered.
+static int16_t g_order[kBrandCount];
+static int16_t g_pos[kBrandCount];
+static bool g_order_ok = false;
+
+static void build_order() {
+    if (g_order_ok) return;
+    int n = 0;
+    for (int k = 0; k < kBrazilCount; ++k) {
+        int i = kBrazil[k];
+        if (i < 0 || i >= kBrandCount) continue;
+        bool dup = false;
+        for (int j = 0; j < n; ++j) dup = dup || g_order[j] == i;
+        if (!dup) g_order[n++] = (int16_t)i;
+    }
+    for (int i = 0; i < kBrandCount; ++i) {
+        if (!brazilian(i)) g_order[n++] = (int16_t)i;
+    }
+    for (int p = 0; p < kBrandCount; ++p) g_pos[g_order[p]] = (int16_t)p;
+    g_order_ok = true;
+}
+
+static int order_at(int pos) {
+    build_order();
+    return g_order[pos];
+}
+
+static int order_pos(int index) {
+    build_order();
+    return index >= 0 && index < kBrandCount ? g_pos[index] : -1;
+}
+
+// from is a catalog index (-1 = before the first). Steps in screen order.
+static int find_probe(int from, int dir) {
+    if (kBrandCount <= 0) return -1;
+    int p = from < 0 ? (dir > 0 ? -1 : 0) : order_pos(from);
+    for (int n = 0; n < kBrandCount; ++n) {
+        p = (p + dir + kBrandCount) % kBrandCount;
+        const int i = order_at(p);
+        if (!in_region(i)) continue;
+        if (kBrands[i].key[probe].proto != PROTO_NONE) return i;
+    }
+    return -1;
 }
 
 static void ensure_sweep() {
@@ -529,7 +786,7 @@ static void ensure_sweep() {
 static void fire_current() {
     ensure_sweep();
     if (sweep_i < 0 || sweep_i >= kBrandCount || kBrands[sweep_i].key[probe].proto == PROTO_NONE) {
-        set_note("No code");
+        set_note("Sem código");
         blip(220, 24);
         return;
     }
@@ -540,212 +797,172 @@ static void fire_current() {
     dirty = true;
 }
 
-static void chip(int x, const char* label, bool on, uint16_t fill) {
-    fill_r(x, 22, 46, 14, 7, on ? fill : C_CARD);
-    draw_r(x, 22, 46, 14, 7, on ? fill : C_LINE);
-    text_at(label, x + 6, 25, on ? C_BG : C_DIM, &fonts::Font0);
+// Position of the brand on screen among the ones this sweep will try.
+static void sweep_place(int* at, int* total) {
+    int n = 0;
+    int pos = 0;
+    for (int p = 0; p < kBrandCount; ++p) {
+        const int i = order_at(p);
+        if (!in_region(i) || kBrands[i].key[probe].proto == PROTO_NONE) continue;
+        ++n;
+        if (i == sweep_i) pos = n;
+    }
+    *at = pos;
+    *total = n;
 }
 
-static void keycap(int x, int y, const char* key, const char* action, bool hot, uint16_t hot_fill) {
-    fill_r(x, y, 74, 26, 4, hot ? hot_fill : C_CARD);
-    draw_r(x, y, 74, 26, 4, hot ? hot_fill : C_LINE);
-    const bool wide = key[0] && key[1];
-    const lgfx::IFont* key_font = wide ? static_cast<const lgfx::IFont*>(&fonts::Font0)
-                                       : static_cast<const lgfx::IFont*>(&fonts::Font2);
-    text_at(key, x + 5, y + (wide ? 9 : 5), hot ? C_BG : C_AMBER, key_font);
-    text_at(action, x + (wide ? 20 : 18), y + 9, hot ? C_BG : C_INK, &fonts::Font0);
+static void chip(int x, const char* label, bool on) {
+    fill_r(x, 19, 52, 15, 7, on ? C_ACC : C_CARD);
+    text_center(label, x + 26, 26, on ? C_BG : C_DIM, F_S);
 }
 
 static void draw_sweep() {
     ensure_sweep();
     paint_begin();
-    header("SEARCH");
-    chip(8, "POWER", probe == KEY_POWER, C_POWER);
-    chip(58, "MUTE", probe == KEY_MUTE, C_AMBER);
-    chip(108, "VOL+", probe == KEY_VOL_UP, C_AMBER);
-    text_at("Tab", 158, 25, C_DIM, &fonts::Font0);
+    top_bar(region_name());
+    chip(8, "Liga", probe == KEY_POWER);
+    chip(64, "Mudo", probe == KEY_MUTE);
+    chip(120, "Vol +", probe == KEY_VOL_UP);
+    hint(182, 20, "T", "troca");
 
     const bool flashed = last_shot == sweep_i && millis() - shot_at < 160;
-    brackets(12, 40, 216, 30, flashed ? C_POWER : C_CYAN);
-    fill_ellipse(120, 54, 100, 15, C_CARD);
-    draw_ellipse(120, 54, 100, 15, flashed ? C_POWER : C_AMBER);
-    if (auto_on) {
-        int sx = 18 + (int)((millis() / 14) % 188);
-        hline(sx, 40, 12, C_CYAN);
-    }
+    fill_r(8, 38, 224, 40, 6, C_CARD);
+    draw_r(8, 38, 224, 40, 6, flashed ? C_RED : (auto_on ? C_ACC : C_LINE));
     if (sweep_i >= 0 && sweep_i < kBrandCount) {
         const Brand& brand = kBrands[sweep_i];
-        text_center(brand.name, 120, 50, C_INK, &fonts::Font2);
-        if (note[0] && millis() < note_until) {
-            text_center(note, 120, 62, C_AMBER, &fonts::Font0);
-        } else {
-            char sub[28];
-            snprintf(sub, sizeof(sub), "%s  ·  %s", probe_label(), brand.proto_name);
-            text_center(sub, 120, 62, flashed ? C_POWER : C_CYAN, &fonts::Font0);
-        }
+        text_center(brand.name, 120, 51, C_INK, F_L);
+        int at = 0;
+        int total = 0;
+        sweep_place(&at, &total);
+        char sub[36];
+        snprintf(sub, sizeof(sub), "%s   %d de %d", brand.proto_name, at, total);
+        text_center(sub, 120, 68, flashed ? C_RED : C_DIM, F_S);
     }
     if (auto_on) {
         uint32_t gap = auto_gap();
         uint32_t gone = millis() - auto_at;
         if (gone > gap) gone = gap;
-        int w = (int)((228L * (gap - gone)) / gap);
-        fill_r(6, 72, 228, 3, 1, C_LINE);
-        if (w > 0) fill_r(6, 72, w, 3, 1, C_CYAN);
+        bar(8, 81, 224, 4, (int)(100 * (gap - gone) / gap), C_ACC);
     }
-    keycap(6, 78, "OK", "fire", true, C_AMBER);
-    keycap(84, 78, "A", auto_on ? "stop" : "auto", auto_on, C_CYAN);
-    keycap(162, 78, "G", "remote", false, C_AMBER);
-    keycap(6, 106, "<", "back", false, C_AMBER);
-    keycap(84, 106, ">", "next", false, C_AMBER);
-    keycap(162, 106, "S", "save", false, C_AMBER);
+    int x = hint(8, 89, "OK", "dispara");
+    x = hint(x, 89, "A", auto_on ? "para" : "auto");
+    hint(x, 89, ", /", "outra marca");
+    x = hint(8, 103, "G", "usar no Controle");
+    hint(x, 103, "S", "salva");
+    tab_bar(TAB_SWEEP);
     paint_end();
 }
 
-static void cap(int x, int y, int w, int h, const char* label, uint16_t ink, bool hot) {
-    fill_r(x, y, w, h, 3, C_CARD);
-    draw_r(x, y, w, h, 3, hot ? C_POWER : C_LINE);
-    text_at(label, x + 7, y + 3, ink, &fonts::Font0);
+// ---- BF (Brute Force): power codes for every TV nearby ----
+
+static bool same_power(const IrKey& a, const IrKey& b) {
+    if (a.proto != b.proto || a.bits != b.bits || a.address != b.address) return false;
+    if (a.proto == PROTO_KASEIKYO || a.proto == PROTO_PIONEER || a.proto == PROTO_NECEXT) return a.command == b.command;
+    return (a.command & 0xFF) == (b.command & 0xFF);
 }
 
-struct Pad {
-    int key;
-    const char* label;
-    int x, y, w, h;
-    int row, col;
-};
+static constexpr int kBlastMax = (int)(sizeof(blast_idx) / sizeof(blast_idx[0]));
 
-static const Pad kPad[] = {
-    {KEY_POWER, "POWER", 8, 40, 50, 16, 0, 0},
-    {KEY_MUTE, "M", 62, 40, 18, 16, 0, 1},
-    {KEY_VOL_UP, "+", 84, 40, 34, 16, 0, 2},
-    {KEY_VOL_DOWN, "-", 122, 40, 34, 16, 0, 3},
-    {KEY_UP, "UP", 84, 58, 34, 14, 1, 1},
-    {KEY_LEFT, "L", 46, 74, 34, 14, 2, 0},
-    {KEY_OK, "OK", 84, 74, 34, 14, 2, 1},
-    {KEY_RIGHT, "R", 122, 74, 34, 14, 2, 2},
-    {KEY_DOWN, "DN", 84, 88, 34, 14, 3, 1},
-    {KEY_CH_UP, "CH+", 8, 104, 36, 14, 4, 0},
-    {KEY_CH_DOWN, "CH-", 48, 104, 36, 14, 4, 1},
-    {KEY_SOURCE, "SRC", 88, 104, 36, 14, 4, 2},
-    {KEY_MENU, "MENU", 128, 104, 42, 14, 4, 3},
-    {KEY_BACK, "BACK", 174, 104, 42, 14, 4, 4},
-};
-static constexpr int kPadN = (int)(sizeof(kPad) / sizeof(kPad[0]));
-
-static int pad_at(int row, int col) {
-    int best = 0;
-    int best_d = 99;
-    for (int i = 0; i < kPadN; ++i) {
-        if (kPad[i].row != row) continue;
-        int d = kPad[i].col - col;
-        if (d < 0) d = -d;
-        if (d < best_d) {
-            best_d = d;
-            best = i;
+// Power is a toggle, so the same code twice in one pass switches the TV back
+// on. Both lists are checked against what is already queued.
+static bool blast_has_tbg(int t) {
+    for (int j = 0; j < blast_n; ++j) {
+        const uint16_t e = blast_idx[j];
+        if (e & kBlastTbg) {
+            if (ir_tbg_same_tbg(t, e & ~kBlastTbg)) return true;
+        } else if (ir_tbg_same(t, kBrands[e].key[KEY_POWER])) {
+            return true;
         }
     }
-    return best;
+    return false;
 }
 
-static void move_focus(int drow, int dcol) {
-    if (pad_i < 0 || pad_i >= kPadN) pad_i = 0;
-    int row = kPad[pad_i].row;
-    int col = kPad[pad_i].col;
-    if (dcol) {
-        int cols[8];
-        int n = 0;
-        for (int i = 0; i < kPadN && n < 8; ++i) {
-            if (kPad[i].row == row) cols[n++] = kPad[i].col;
+static void add_tbg(int t) {
+    if (t < 0 || blast_n >= kBlastMax) return;
+    for (int j = 0; j < blast_n; ++j) {
+        if (blast_idx[j] == (kBlastTbg | t)) return;
+    }
+    if (!blast_has_tbg(t)) blast_idx[blast_n++] = (uint16_t)(kBlastTbg | t);
+}
+
+static void build_blast() {
+    blast_n = 0;
+    for (int p = 0; p < kBrandCount && blast_n < kBlastMax; ++p) {
+        const int i = order_at(p);
+        if (!in_region(i)) continue;
+        const IrKey& key = kBrands[i].key[KEY_POWER];
+        if (key.proto == PROTO_NONE) continue;
+        bool dup = false;
+        for (int j = 0; j < blast_n; ++j) {
+            if (same_power(key, kBrands[blast_idx[j]].key[KEY_POWER])) {
+                dup = true;
+                break;
+            }
         }
-        int at = 0;
-        for (int i = 0; i < n; ++i) if (cols[i] == col) at = i;
-        if (n > 0) col = cols[(at + dcol + n) % n];
+        if (!dup) blast_idx[blast_n++] = (uint16_t)i;
     }
-    if (drow) {
-        row += drow;
-        if (row < 0) row = 4;
-        if (row > 4) row = 0;
+    // TV-B-Gone: Europe and Oceania start with its European table, every
+    // other region (Brasil included) with the North American one.
+    const uint8_t want = storage_region();
+    const bool eu_first = want == 1 || want == 16;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool eu = eu_first ? pass == 0 : pass == 1;
+        const int n = eu ? ir_tbg_eu_count() : ir_tbg_na_count();
+        for (int k = 0; k < n; ++k) add_tbg(eu ? ir_tbg_eu(k) : ir_tbg_na(k));
     }
-    pad_i = pad_at(row, col);
+}
+
+static void blast_step() {
+    if (!blast_on || blast_n <= 0) return;
+    // One pass, then stop. Power is a toggle on most sets, so a second pass
+    // would switch back on the TV the first pass switched off.
+    if (blast_i >= blast_n) {
+        blast_on = false;
+        set_note("Pronto");
+        blip(980, 18);
+        return;
+    }
+    // A short gap lets each TV take the code before the next one starts.
+    if (millis() - blast_at < 120) return;
+    const uint16_t e = blast_idx[blast_i];
+    if (e & kBlastTbg) {
+        ir_tbg_label(e & ~kBlastTbg, blast_code, sizeof(blast_code));
+        ir_send_tbg(e & ~kBlastTbg);
+    } else {
+        const IrKey& key = kBrands[e].key[KEY_POWER];
+        ir_format(key, blast_code, sizeof(blast_code));
+        ir_send(key);
+    }
+    blast_at = millis();
+    blast_i++;
     dirty = true;
 }
 
-static void focus_key(int key) {
-    for (int i = 0; i < kPadN; ++i) {
-        if (kPad[i].key == key) {
-            pad_i = i;
-            break;
-        }
-    }
-}
-
-static void draw_remote() {
+static void draw_power() {
     paint_begin();
-    header("REMOTE");
-    text_at(remote_title(), 8, 23, C_INK, &fonts::Font0);
-    text_at(remote_proto(), 130, 23, C_CYAN, &fonts::Font0);
-    if (!remote_is_raw()) {
-        if (pad_i < 0 || pad_i >= kPadN) pad_i = 0;
-        for (int i = 0; i < kPadN; ++i) {
-            bool on = i == pad_i;
-            bool power = kPad[i].key == KEY_POWER;
-            if (on) {
-                fill_r(kPad[i].x, kPad[i].y, kPad[i].w, kPad[i].h, 3, power ? C_POWER : C_AMBER);
-            } else {
-                fill_r(kPad[i].x, kPad[i].y, kPad[i].w, kPad[i].h, 3, C_CARD);
-                draw_r(kPad[i].x, kPad[i].y, kPad[i].w, kPad[i].h, 3, power ? C_POWER : C_LINE);
-            }
-            text_center(kPad[i].label, kPad[i].x + kPad[i].w / 2, kPad[i].y + kPad[i].h / 2,
-                        on ? C_BG : (power ? C_POWER : C_INK), &fonts::Font0);
-        }
-        text_at("G save", 176, 42, C_DIM, &fonts::Font0);
+    top_bar("Brute Force");
+    text_at("Liga ou desliga as TVs por perto.", 8, 20, C_INK, F_S);
+    text_at("Cada código uma vez. OK para no meio.", 8, 34, C_DIM, F_S);
+    char count[40];
+    if (blast_on) {
+        bar(8, 54, 224, 10, blast_n > 0 ? blast_i * 100 / blast_n : 0, C_RED);
+        snprintf(count, sizeof(count), "%d de %d", blast_i, blast_n);
+        text_at(count, 8, 69, C_INK, F_S);
+        text_right(blast_code, 232, 72, C_DIM, F_C);
+        fill_r(8, 88, 224, 24, 6, C_RED);
+        text_center("OK para", 120, 100, C_INK, F_S);
     } else {
-        text_at("Raw signal", 8, 48, C_INK, &fonts::Font2);
-        cap(8, 78, 100, 22, "SEND", C_AMBER, pad_i == 6);
+        snprintf(count, sizeof(count), "%d códigos, %s primeiro", blast_n, region_name());
+        text_at(count, 8, 58, C_DIM, F_S);
+        fill_r(8, 88, 224, 24, 6, C_CARD);
+        draw_r(8, 88, 224, 24, 6, C_RED);
+        text_center("OK começa", 120, 100, C_INK, F_S);
     }
-    footer("OK sends    ` back");
+    tab_bar(TAB_BLAST);
     paint_end();
 }
 
-static void draw_name() {
-    paint_begin();
-    header("SAVE");
-    fill_r(8, 40, 224, 28, 4, C_CARD);
-    draw_r(8, 40, 224, 28, 4, C_AMBER);
-    char shown[16];
-    snprintf(shown, sizeof(shown), "%s_", name_buf);
-    text_at(shown, 16, 46, C_INK, &fonts::Font2);
-    text_at(remote_title(), 8, 78, C_CYAN, &fonts::Font0);
-    footer("OK save    ` cancel");
-    paint_end();
-}
-
-static void draw_list(const char* title, int count, const char* (*label)(int), const char* (*sub)(int), const char* hint) {
-    paint_begin();
-    header(title);
-    if (count <= 0) {
-        text_at("Empty", 8, 48, C_DIM, &fonts::Font2);
-    } else {
-        if (list_sel < 0) list_sel = 0;
-        if (list_sel >= count) list_sel = count - 1;
-        const int rows = 4;
-        int start = list_sel - 1;
-        if (start < 0) start = 0;
-        if (start > count - rows) start = count - rows;
-        if (start < 0) start = 0;
-        for (int row = 0; row < rows && start + row < count; ++row) {
-            int i = start + row;
-            int y = 26 + row * 24;
-            bool on = i == list_sel;
-            fill_r(8, y, 224, 22, 3, C_CARD);
-            draw_r(8, y, 224, 22, 3, on ? C_AMBER : C_LINE);
-            text_at(label(i), 14, y + 5, on ? C_AMBER : C_INK, &fonts::Font0);
-            if (sub) text_at(sub(i), 140, y + 6, C_CYAN, &fonts::Font0);
-        }
-    }
-    footer(hint);
-    paint_end();
-}
+// ---- Lists behind Mais ----
 
 static const char* fav_label(int i) {
     const Favorite* fav = storage_at(i);
@@ -755,19 +972,20 @@ static const char* fav_sub(int i) {
     const Favorite* fav = storage_at(i);
     return fav ? fav->brand : "";
 }
+
 static int here_count() {
     int n = 0;
     for (int i = 0; i < kBrandCount; ++i) {
-        if (storage_region() != 0 && storage_region() != 31 && (kRegion[i] & storage_region()) == 0) continue;
-        n++;
+        if (in_region(i)) n++;
     }
     return n;
 }
 
 static int here_at(int nth) {
     int n = 0;
-    for (int i = 0; i < kBrandCount; ++i) {
-        if (storage_region() != 0 && storage_region() != 31 && (kRegion[i] & storage_region()) == 0) continue;
+    for (int p = 0; p < kBrandCount; ++p) {
+        const int i = order_at(p);
+        if (!in_region(i)) continue;
         if (n == nth) return i;
         n++;
     }
@@ -778,201 +996,129 @@ static const char* here_label(int i) { return kBrands[here_at(i)].name; }
 static const char* here_sub(int i) { return kBrands[here_at(i)].proto_name; }
 static const char* file_label(int i) { return file_name[i]; }
 static const char* sig_label(int i) { return sig_name[i]; }
-static const char* sig_sub(int i) { return sig_raw[i] ? "RAW" : "IR"; }
-
-static bool same_power(const IrKey& a, const IrKey& b) {
-    if (a.proto != b.proto || a.bits != b.bits || a.address != b.address) return false;
-    if (a.proto == PROTO_KASEIKYO || a.proto == PROTO_PIONEER) return a.command == b.command;
-    return (a.command & 0xFF) == (b.command & 0xFF);
+static const char* sig_sub(int i) { return sig_raw[i] ? "bruto" : "IR"; }
+static const char* region_label(int i) { return kRegionName[i]; }
+static const char* region_sub(int i) {
+    if (storage_region() == 0) return "";  // first start: nothing chosen yet
+    return i == region_index(storage_region()) ? "atual" : "";
 }
 
-static void build_blast() {
-    blast_n = 0;
-    for (int i = 0; i < kBrandCount && blast_n < (int)(sizeof(blast_idx) / sizeof(blast_idx[0])); ++i) {
-        if (storage_region() != 0 && storage_region() != 31 && (kRegion[i] & storage_region()) == 0) continue;
-        const IrKey& key = kBrands[i].key[KEY_POWER];
-        if (key.proto == PROTO_NONE) continue;
-        bool dup = false;
-        for (int j = 0; j < blast_n; ++j) {
-            if (same_power(key, kBrands[blast_idx[j]].key[KEY_POWER])) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) blast_idx[blast_n++] = i;
+static constexpr int kMoreN = 5;
+enum { MORE_FAVS = 0, MORE_BRANDS, MORE_REGION, MORE_SOUND, MORE_HELP };
+
+static const char* more_label(int i) {
+    static const char* const text[kMoreN] = {"Salvos", "Marcas", "Região", "Som", "Ajuda"};
+    return text[i];
+}
+
+static const char* more_sub(int i) {
+    switch (i) {
+        case MORE_FAVS: return "suas TVs";
+        case MORE_BRANDS: return "controle por marca";
+        case MORE_REGION: return region_name();
+        case MORE_SOUND: return storage_sound() ? "ligado" : "desligado";
+        case MORE_HELP: return "como usar";
+        default: return "";
     }
 }
 
-static void draw_power() {
-    paint_begin();
-    header("POWER");
-    const int bw = 100;
-    const int bh = 36;
-    const int y0 = 46;
-    const int x0 = 16;
-    if (blast_on && blast_log_n > 0) text_center(blast_log[blast_log_n - 1], 120, 32, C_POWER, &fonts::Font0);
-    brackets(8, 40, 224, 48, blast_on ? C_POWER : C_CYAN);
-    const char* lab[2] = {"ON", "OFF"};
-    for (int i = 0; i < 2; ++i) {
-        int x = x0 + i * (bw + 8);
-        bool armed = blast_on && i == blast_arm;
-        bool sel = i == blast_sel;
-        fill_r(x, y0, bw, bh, 8, armed ? C_POWER : C_CARD);
-        draw_r(x, y0, bw, bh, 8, armed ? C_POWER : (sel ? C_AMBER : C_LINE));
-        text_center(lab[i], x + bw / 2, y0 + bh / 2, armed ? C_BG : (sel ? C_AMBER : C_INK), &fonts::Font2);
-    }
-    if (blast_on) {
-        fill_r(16, 92, 208, 22, 6, C_POWER);
-        text_at("OK", 28, 98, C_BG, &fonts::Font0);
-        text_center("STOP", 128, 103, C_BG, &fonts::Font2);
-    }
-    footer("` back");
-    paint_end();
+static void hints_more() { hint(8, 100, "OK", "abre"); }
+static void hints_favs() {
+    int x = hint(8, 100, "OK", "usa no Controle");
+    hint(x, 100, "Del", "apaga");
 }
-
-static void draw_boot() {
-    paint_begin();
-    header("");
-    const int x = 78;
-    const int y = 36;
-    const int w = 84;
-    const int h = 56;
-    draw_r(x, y, w, h, 4, C_CYAN);
-    fill_r(x + 7, y + 7, w - 14, 34, 2, C_CARD);
-    int span = w - 22;
-    int sx = x + 11 + (int)(((millis() - boot_at) % 900) * span / 900);
-    vline(sx, y + 10, 28, C_AMBER);
-    fill_r(x + w / 2 - 8, y + h - 10, 16, 4, 1, C_DIM);
-    fill_r(x + w / 2 - 18, y + h - 6, 36, 3, 1, C_LINE);
-    text_center("1.1.10", 120, 112, C_DIM, &fonts::Font0);
-    paint_end();
+static void hints_brands() {
+    int x = hint(8, 100, "OK", "usa no Controle");
+    hint(x, 100, "D", "cartão SD");
 }
-
-static int region_index(uint8_t bits) {
-    for (int i = 0; i < 6; ++i) if (kRegionBit[i] == bits) return i;
-    return 0;
+static void hints_sd() {
+    int x = hint(8, 100, "OK", "abre");
+    hint(x, 100, "`", "volta");
 }
-
-static void draw_region() {
-    paint_begin();
-    header("REGION");
-    const int rows = 4;
-    int start = list_sel - 1;
-    if (start < 0) start = 0;
-    if (start > 6 - rows) start = 6 - rows;
-    for (int row = 0; row < rows; ++row) {
-        int i = start + row;
-        int y = 24 + row * 23;
-        bool on = i == list_sel;
-        fill_r(8, y, 224, 21, 3, C_CARD);
-        draw_r(8, y, 224, 21, 3, on ? C_AMBER : C_LINE);
-        text_at(kRegionName[i], 18, y + 3, on ? C_AMBER : C_INK, &fonts::Font2);
-    }
-    footer("OK");
-    paint_end();
+static void hints_sigs() {
+    int x = hint(8, 100, "OK", "testa");
+    hint(x, 100, "S", "salva o arquivo");
 }
+static void hints_region() { hint(8, 100, "OK", "escolhe"); }
 
-static const char* kHelp[] = {
-    "NETWORK",
+// ---- Ajuda ----
+
+static const char* const kHelp[] = {
+    "O CONTROLE VEM PRIMEIRO",
     "",
-    "On the home menu, R",
-    "changes the region.",
-    "1 or OK opens NETWORK.",
-    "Pick a Wi-Fi and press OK.",
-    "Type the password once.",
-    "Next time it is saved.",
+    "O aparelho abre no controle da",
+    "última TV usada. As teclas do",
+    "Cardputer são as teclas da TV:",
+    "; . , /  setas     OK confirma",
+    "P liga    M mudo    F fonte",
+    "H menu    X voltar",
+    "= e -  volume (pode segurar)",
+    "N e B  canal",
+    "S  guarda a TV nos salvos",
     "",
-    "The TVs must use that",
-    "same Wi-Fi. The list shows",
-    "name, brand and IP.",
-    "One TV stays in the list.",
-    "OK opens it.",
+    "AS ABAS",
     "",
-    "Wi-Fi Remote is a network",
-    "remote. Arrows pick a key.",
-    "OK sends that key by Wi-Fi.",
-    "You do not aim at the TV.",
-    "IR OK is a second button.",
-    "Space sends only that one,",
-    "to accept a prompt.",
-    "Samsung, LG, Sony, Roku,",
-    "Panasonic and Philips.",
+    "1 Controle    2 Buscar",
+    "3 BF (Brute Force)",
+    "4 Rede        5 Mais",
+    "Tab passa para a próxima.",
+    "` volta. Ctrl+M liga o som.",
     "",
-    "Rickroll Attack sends the",
-    "test video. YouTube Attack",
-    "is your own list.",
-    "Add link, give it a name.",
-    "E changes a saved link.",
-    "X asks, then OK removes it.",
-    "` goes back.",
-    "The screen says Video sent.",
+    "BUSCAR",
     "",
-    "IR remote is the other pad.",
-    "G opens it. Those keys are",
-    "infrared, so aim at the TV.",
-    "Brands: LG, Samsung, Sony,",
-    "Philips, Hisense, TCL,",
-    "Panasonic, Toshiba, Sharp,",
-    "Grundig, JVC, Hitachi,",
-    "Sanyo, Telefunken, NEC.",
-    "W picks another network.",
-    "In NETWORK, R searches.",
-    "The bar fills, then it stops.",
-    "It does not call out.",
+    "Aponte para a TV. T troca o",
+    "sinal de teste: Liga, Mudo ou",
+    "Vol +. Mudo e Vol + testam sem",
+    "desligar a tela.",
+    "OK dispara a marca da tela.",
+    ", e / trocam de marca.",
+    "A percorre as marcas sozinho.",
+    "Quando a TV reagir, aperte A",
+    "de novo e confira com OK.",
+    "G leva a marca ao Controle.",
     "",
-    "HOW TO HUNT UNKNOWN TVs",
+    "REDE",
     "",
-    "1. FILTER BY REGION",
+    "OK liga o Wi-Fi e mostra as",
+    "redes. A senha é digitada uma",
+    "vez e fica guardada.",
+    "A TV precisa estar na mesma",
+    "rede. R procura de novo.",
+    "W escolhe outra rede.",
+    "Controle Wi-Fi: Samsung, LG,",
+    "Sony, Roku, Panasonic, Philips.",
+    "A TV pode pedir para permitir",
+    "ou mostrar um PIN.",
+    "Espaço manda OK por",
+    "infravermelho, para aceitar.",
+    "Enviar vídeo abre um link do",
+    "YouTube na TV. X apaga um",
+    "link guardado, E edita.",
+    "` no começo da Rede desliga",
+    "o Wi-Fi.",
     "",
-    "Pick your region first",
-    "(or ALL) to narrow down",
-    "the brand list and find",
-    "the TV faster.",
+    "BF (BRUTE FORCE)",
     "",
-    "2. SEARCH & LOCK-ON",
+    "Liga ou desliga as TVs por",
+    "perto. Manda o código de liga",
+    "de cada marca do catálogo e",
+    "depois os do TV-B-Gone, cada",
+    "um uma vez. OK começa e para.",
     "",
-    "- Test signal [Tab]:",
-    "Switch between POWER,",
-    "MUTE, or VOL+.",
-    "Tip: Use MUTE or VOL+",
-    "to test a TV without",
-    "turning it off.",
+    "MAIS",
     "",
-    "- Manual mode [< / >]:",
-    "Step through brands",
-    "one by one. [OK] fires",
-    "the signal.",
-    "",
-    "- Auto sweep [A]:",
-    "Cycles brands for you.",
-    "Watch the TV. The second",
-    "it reacts, press [A]",
-    "again to FREEZE on that",
-    "brand. Use [< / >] and",
-    "[OK] to double-check.",
-    "",
-    "3. TAKE CONTROL & SAVE",
-    "",
-    "- Once locked on, press",
-    "[G] to open the full",
-    "TV remote.",
-    "",
-    "- Press [S] anytime to",
-    "save the brand to your",
-    "favorites.",
-    "",
-    "4. ON / OFF (BRUTE FORCE)",
-    "",
-    "- Pick ON or OFF. [OK]",
-    "spams power codes across",
-    "all brands, nonstop.",
-    "Press [OK] again to",
-    "abort.",
+    "Salvos guarda até 8 TVs.",
+    "Marcas abre o controle de uma",
+    "marca. D lê arquivos .ir do",
+    "cartão SD, na pasta /ir.",
+    "Região encurta a busca.",
 };
+static constexpr int kHelpN = (int)(sizeof(kHelp) / sizeof(kHelp[0]));
+static constexpr int kHelpRows = 7;
 
-static bool help_heading(const char* line) {
-    if (!line || !line[0]) return false;
-    for (const char* p = line; *p; ++p) {
+static bool help_heading(const char* text) {
+    if (!text || !text[0]) return false;
+    for (const char* p = text; *p; ++p) {
         if (*p >= 'a' && *p <= 'z') return false;
     }
     return true;
@@ -980,44 +1126,64 @@ static bool help_heading(const char* line) {
 
 static void draw_help() {
     paint_begin();
-    header("HELP");
-    const int n = (int)(sizeof(kHelp) / sizeof(kHelp[0]));
-    const int rows = 8;
-    const int pitch = 12;
-    if (help_top > n - rows) help_top = n - rows;
+    top_bar("Ajuda");
+    if (help_top > kHelpN - kHelpRows) help_top = kHelpN - kHelpRows;
     if (help_top < 0) help_top = 0;
-    for (int i = 0; i < rows && help_top + i < n; ++i) {
-        const char* line = kHelp[help_top + i];
-        if (!line[0]) continue;
-        text_at(line, 10, 24 + i * pitch, help_heading(line) ? C_AMBER : C_INK, &fonts::Font0);
+    for (int i = 0; i < kHelpRows && help_top + i < kHelpN; ++i) {
+        const char* text = kHelp[help_top + i];
+        if (!text[0]) continue;
+        text_at(text, 8, 19 + i * 14, help_heading(text) ? C_ACC : C_INK, F_S);
     }
-    if (n > rows) {
-        int track = rows * pitch - 4;
-        vline(230, 24, track, C_LINE);
-        int span = n - rows;
-        int y = 24;
-        if (span > 0) y += (help_top * (track - 10)) / span;
-        fill_r(228, y, 3, 10, 1, C_AMBER);
+    if (kHelpN > kHelpRows) {
+        int track = kHelpRows * 14 - 2;
+        int y = 19 + help_top * (track - 12) / (kHelpN - kHelpRows);
+        fill_r(235, y, 3, 12, 1, C_ACC);
     }
-    footer(help_top + rows < n ? "` back     down" : "` back");
+    tab_bar(TAB_MORE);
     paint_end();
 }
 
-static void draw_bar(int y, int pct) {
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    fill_r(16, y, 208, 12, 4, C_LINE);
-    int w = pct * 208 / 100;
-    if (pct > 0 && w < 12) w = 12;
-    if (w > 0) fill_r(16, y, w, 12, 4, C_CYAN);
+static void draw_boot() {
+    paint_begin();
+    lgfx::LovyanGFX* g = gfx();
+    g->setFont(F_L);
+    g->setTextSize(2);
+    g->setTextColor(C_RED);
+    g->setTextDatum(textdatum_t::middle_center);
+    g->drawString(kName, 120, 52);
+    g->setTextSize(1);
+    g->setTextDatum(textdatum_t::top_left);
+    fill_r(56, 76, 128, 3, 1, C_CARD);
+    int sx = 56 + (int)(((millis() - boot_at) % 900) * 104 / 900);
+    fill_r(sx, 76, 24, 3, 1, C_ACC);
+    text_center(kVersion, 120, 98, C_DIM, F_S);
+    paint_end();
+}
+
+// ---- Rede ----
+
+// Copies at most `chars` characters, and never half of an accented one.
+static void clip_text(char* dst, int cap, const char* src, int chars) {
+    int j = 0;
+    int n = 0;
+    if (!src) src = "";
+    while (src[j] && j < cap - 1) {
+        bool lead = ((unsigned char)src[j] & 0xC0) != 0x80;
+        if (lead && n == chars) break;
+        if (lead) ++n;
+        dst[j] = src[j];
+        ++j;
+    }
+    while (j > 0 && src[j] && ((unsigned char)src[j] & 0xC0) == 0x80) --j;
+    dst[j] = 0;
 }
 
 static void draw_search_waves(int phase) {
     const int x = 120;
-    const int y = 62;
-    fill_ellipse(x, y, 3, 3, C_CYAN);
+    const int y = 66;
+    fill_circle(x, y, 3, C_ACC);
     for (int ring = 1; ring <= 3; ++ring) {
-        uint16_t color = ring <= phase ? C_CYAN : C_LINE;
+        uint16_t color = ring <= phase ? C_ACC : C_LINE;
         int rx = 8 + ring * 16;
         int ry = 5 + ring * 8;
         for (int deg = 206; deg <= 334; deg += 7) {
@@ -1027,42 +1193,40 @@ static void draw_search_waves(int phase) {
     }
 }
 
-static void draw_net_rows(int y0, int row_h, int visible) {
+// Three rows of whatever list the network screen is on.
+static void draw_net_rows() {
     int count = cast_count();
     int sel = cast_sel();
     if (sel < 0) sel = 0;
+    const int rows = 3;
     int start = sel - 1;
+    if (start > count - rows) start = count - rows;
     if (start < 0) start = 0;
-    if (count <= visible) start = 0;
-    else if (start > count - visible) start = count - visible;
-    for (int row = 0; row < visible && start + row < count; ++row) {
+    for (int row = 0; row < rows && start + row < count; ++row) {
         int i = start + row;
-        int y = y0 + row * row_h;
+        int y = 19 + row * 26;
         bool on = i == sel;
         CastRow item;
         cast_row(i, &item);
-        fill_r(8, y, 224, row_h - 2, 3, C_CARD);
-        draw_r(8, y, 224, row_h - 2, 3, on ? C_AMBER : C_LINE);
-        char num[8];
-        snprintf(num, sizeof(num), "%d", i + 1);
-        text_at(num, 14, y + 4, C_CYAN, &fonts::Font0);
-        text_at(item.title, 28, y + 3, on ? C_AMBER : C_INK, &fonts::Font0);
-        if (item.sub[0]) text_at(item.sub, 28, y + 14, C_DIM, &fonts::Font0);
-        if (item.extra[0]) {
-            int w = (int)strlen(item.extra) * 6;
-            text_at(item.extra, 224 - w, y + (item.sub[0] ? 14 : 4), C_CYAN, &fonts::Font0);
-        }
+        fill_r(8, y, 224, 24, 4, on ? C_ACC : C_CARD);
+        // One line: the name, and on the right the address of a TV or the
+        // note of a network ("salva"). The brand of a TV is on its own screen.
+        char title[100];
+        const char* right = item.extra[0] ? item.extra : item.sub;
+        clip_text(title, sizeof(title), item.title, item.extra[0] ? 19 : (right[0] ? 26 : 34));
+        text_at(title, 16, y + 6, on ? C_BG : C_INK, F_S);
+        if (item.extra[0]) text_right(right, 224, y + 8, on ? C_BG : C_DIM, F_C);
+        else if (right[0]) text_right(right, 224, y + 6, on ? C_BG : C_DIM, F_S);
     }
 }
 
 static void mark_youtube(int x, int y) {
-    uint16_t red = M5Cardputer.Display.color565(230, 33, 23);
-    fill_r(x, y, 28, 18, 5, red);
+    fill_r(x, y, 28, 18, 5, C_RED);
     fill_tri(x + 11, y + 4, x + 11, y + 14, x + 20, y + 9, C_INK);
 }
 
 static void mark_wifi(int x, int y, uint16_t color) {
-    fill_ellipse(x + 14, y + 16, 2, 2, color);
+    fill_circle(x + 14, y + 16, 2, color);
     for (int ring = 1; ring <= 3; ++ring) {
         int rx = 3 + ring * 3;
         int ry = 2 + ring * 2;
@@ -1080,200 +1244,199 @@ static void mark_ir(int x, int y, uint16_t color) {
     line(x + 12, y + 16, x + 22, y + 19, color);
 }
 
+// The four things to do with a TV that was found, in the order cast_net lists them.
 static void draw_tv_actions(int sel) {
+    static const char* const title[4] = {"Controle Wi-Fi", "Rickroll", "Enviar vídeo", "Controle IR"};
     for (int i = 0; i < 4; ++i) {
-        int col = i % 2;
-        int row = i / 2;
-        int x = 8 + col * 116;
-        int y = 24 + row * 50;
-        const int w = 108;
-        const int h = 46;
+        int x = 8 + (i % 2) * 114;
+        int y = 19 + (i / 2) * 48;
+        const int w = 110;
+        const int h = 44;
         bool on = i == sel;
-        fill_r(x, y, w, h, 8, on ? C_AMBER : C_LINE);
-        fill_r(x + 2, y + 2, w - 4, h - 4, 6, C_CARD);
-        int mx = x + (w - 28) / 2;
-        if (i == 0) mark_wifi(mx - 2, y + 1, on ? C_CYAN : C_DIM);
-        else if (i == 3) mark_ir(mx, y + 1, on ? C_AMBER : C_DIM);
-        else mark_youtube(mx, y + 2);
-        const char* title = "Wi-Fi";
-        const char* sub = "Remote";
-        uint16_t subc = C_CYAN;
-        if (i == 1) {
-            title = "Rickroll";
-            sub = "Attack";
-            subc = C_POWER;
-        } else if (i == 2) {
-            title = "YouTube";
-            sub = "Custom Attack";
-            subc = C_POWER;
-        } else if (i == 3) {
-            title = "IR";
-            sub = "Remote";
-            subc = C_AMBER;
+        fill_r(x, y, w, h, 6, C_CARD);
+        if (on) {
+            draw_r(x, y, w, h, 6, C_ACC);
+            draw_r(x + 1, y + 1, w - 2, h - 2, 5, C_ACC);
         }
-        text_center(title, x + w / 2, y + 28, on ? C_AMBER : C_INK, &fonts::Font0);
-        text_center(sub, x + w / 2, y + 38, subc, &fonts::Font0);
+        int mx = x + (w - 28) / 2;
+        if (i == 0) mark_wifi(mx, y + 2, on ? C_ACC : C_DIM);
+        else if (i == 3) mark_ir(mx, y + 3, on ? C_ACC : C_DIM);
+        else mark_youtube(mx, y + 5);
+        text_center(title[i], x + w / 2, y + 34, on ? C_INK : C_DIM, F_S);
+    }
+}
+
+// The Wi-Fi remote of the TV picked in Rede. Same pad, other way to the TV.
+static void draw_wifi_pad() {
+    const char* name = cast_tv_name();
+    if (!name || !name[0]) name = cast_tv_brand();
+    if (!name || !name[0]) name = "TV";
+    char shown[90];
+    clip_text(shown, sizeof(shown), name, 20);
+    text_at(shown, 8, 18, C_INK, F_S);
+    WifiPhase phase = wifi_remote_phase();
+    if (phase == WIFI_PHASE_READY) {
+        text_right("Wi-Fi pronto", 232, 18, C_ACC, F_S);
+        draw_pad();
+        return;
+    }
+    text_right("Wi-Fi", 232, 18, C_DIM, F_S);
+    if (phase == WIFI_PHASE_PIN) {
+        fill_r(6, 33, 228, 82, 6, C_CARD);
+        text_center("PIN que a TV mostra", 120, 47, C_ACC, F_L);
+        fill_r(70, 60, 100, 24, 4, C_BG);
+        draw_r(70, 60, 100, 24, 4, C_ACC);
+        char pin[16];
+        snprintf(pin, sizeof(pin), "%s_", wifi_remote_pin());
+        text_center(pin, 120, 72, C_INK, F_L);
+        text_center("OK envia    Espaço: OK por IR", 120, 100, C_DIM, F_S);
+    } else if (phase == WIFI_PHASE_ALLOW) {
+        draw_panel("Permita na TV", "A TV mostra um pedido na tela", "Espaço manda OK por infravermelho", C_ACC);
+    } else if (phase == WIFI_PHASE_DOWN) {
+        draw_panel("Sem resposta", "A TV não respondeu pelo Wi-Fi", "G abre o controle por infravermelho", C_RED);
+    } else if (phase == WIFI_PHASE_IR) {
+        draw_panel("Só infravermelho", "Esta TV não tem controle Wi-Fi", "G abre o controle por infravermelho", C_INK);
+    } else {
+        draw_panel("Conectando", "Falando com a TV pelo Wi-Fi", "` volta", C_INK);
     }
 }
 
 static void draw_net() {
     paint_begin();
+    if (!cast_active()) {
+        top_bar("Rede");
+        fill_r(6, 19, 228, 96, 6, C_CARD);
+        text_center("Wi-Fi desligado", 120, 40, C_INK, F_L);
+        text_center("OK liga e procura as redes", 120, 66, C_ACC, F_S);
+        text_center("A TV e o aparelho precisam", 120, 86, C_DIM, F_S);
+        text_center("estar na mesma rede", 120, 100, C_DIM, F_S);
+        tab_bar(TAB_NET);
+        paint_end();
+        return;
+    }
     CastView view = cast_view();
-    const char* mode = "WIFI";
-    if (view == CAST_SEEK || view == CAST_LIST || view == CAST_EMPTY) mode = "TVS";
-    if (view == CAST_PAD) mode = "WIFI";
-    if (view == CAST_TV || view == CAST_LINKS || view == CAST_SENT || view == CAST_URL || view == CAST_LABEL) mode = "SEND";
-    header(mode);
     const char* ssid = cast_ssid();
     if (!ssid) ssid = "";
+    const char* note_text = cast_detail();
+    if (!note_text) note_text = "";
+
+    if (view == CAST_PAD) {
+        top_bar("");
+        draw_wifi_pad();
+        tab_bar(TAB_REMOTE);
+        paint_end();
+        return;
+    }
 
     if (view == CAST_NETS) {
-        text_at("Wi-Fi", 8, 24, C_AMBER, &fonts::Font2);
+        top_bar("Redes Wi-Fi");
         if (cast_count() <= 0) {
-            text_center(cast_detail()[0] ? cast_detail() : "Scanning", 120, 72, C_INK, &fonts::Font2);
-            footer("R scan    ` home");
+            text_center(note_text[0] ? note_text : "Procurando redes", 120, 60, C_INK, F_S);
+            int x = hint(8, 100, "R", "procura");
+            hint(x, 100, "`", "desliga o Wi-Fi");
         } else {
-            const char* hint = cast_detail();
-            if (hint && strstr(hint, "wifi.txt")) text_at(hint, 72, 30, C_POWER, &fonts::Font0);
-            draw_net_rows(44, 26, 3);
-            footer("OK join    R scan    W");
+            draw_net_rows();
+            int x = hint(8, 100, "OK", "entra");
+            x = hint(x, 100, "R", "procura");
+            hint(x, 100, "`", "desliga");
         }
     } else if (view == CAST_JOIN) {
-        text_center("Joining", 120, 42, C_AMBER, &fonts::Font2);
-        text_center(ssid[0] ? ssid : "...", 120, 68, C_CYAN, &fonts::Font2);
-        draw_bar(92, cast_progress());
-        footer("W networks");
+        top_bar("Wi-Fi");
+        text_center("Entrando na rede", 120, 36, C_DIM, F_S);
+        char shown[100];
+        clip_text(shown, sizeof(shown), ssid[0] ? ssid : "...", 26);
+        text_center(shown, 120, 58, C_INK, F_L);
+        bar(16, 76, 208, 10, cast_progress(), C_ACC);
+        hint(8, 100, "W", "outras redes");
     } else if (view == CAST_FAIL) {
-        text_center("Join failed", 120, 42, C_POWER, &fonts::Font2);
-        text_center(ssid, 120, 64, C_INK, &fonts::Font0);
-        text_center(cast_detail()[0] ? cast_detail() : "Try again", 120, 82, C_DIM, &fonts::Font0);
-        footer("OK retry    W back");
+        top_bar("Wi-Fi");
+        text_center("Não conectou", 120, 34, C_RED, F_L);
+        char shown[100];
+        clip_text(shown, sizeof(shown), ssid, 34);
+        text_center(shown, 120, 56, C_INK, F_S);
+        text_center(note_text[0] ? note_text : "Confira a senha", 120, 74, C_DIM, F_S);
+        int x = hint(8, 100, "OK", "tenta de novo");
+        hint(x, 100, "W", "redes");
     } else if (view == CAST_SEEK) {
-        int phase = (int)((millis() / 280) % 4);
-        draw_search_waves(phase);
+        top_bar("TVs");
+        draw_search_waves((int)((millis() / 280) % 4));
         int pct = cast_progress();
-        if (pct < 0) pct = 0;
-        const char* cap = cast_detail();
-        text_center(cap && cap[0] ? cap : "Searching", 120, 82, C_INK, &fonts::Font0);
-        draw_bar(96, pct);
-        footer("W networks");
+        if (pct < 0) pct = 100;
+        text_center(note_text[0] ? note_text : "Procurando TVs", 120, 84, C_INK, F_S);
+        bar(16, 98, 208, 8, pct, C_ACC);
     } else if (view == CAST_EMPTY) {
-        text_center("No TVs found", 120, 42, C_INK, &fonts::Font2);
-        text_center("Use the same Wi-Fi", 120, 66, C_DIM, &fonts::Font0);
-        text_center("as the television", 120, 80, C_DIM, &fonts::Font0);
-        footer("R search    W Wi-Fi");
+        top_bar("TVs");
+        text_center("Nenhuma TV encontrada", 120, 34, C_INK, F_L);
+        text_center("A TV precisa estar ligada e", 120, 58, C_DIM, F_S);
+        text_center("na mesma rede Wi-Fi", 120, 72, C_DIM, F_S);
+        int x = hint(8, 100, "R", "procura de novo");
+        hint(x, 100, "W", "redes");
     } else if (view == CAST_LIST) {
-        text_at(cast_detail()[0] ? cast_detail() : "Choose", 8, 24, C_AMBER, &fonts::Font2);
-        draw_net_rows(46, 26, 3);
-        footer("OK open    R again");
+        top_bar(note_text[0] ? note_text : "TVs");
+        draw_net_rows();
+        int x = hint(8, 100, "OK", "abre");
+        hint(x, 100, "R", "procura de novo");
     } else if (view == CAST_TV) {
+        char shown[90];
+        clip_text(shown, sizeof(shown), cast_tv_name(), 22);
+        top_bar(shown);
         draw_tv_actions(cast_sel());
-        footer("OK open    space IR OK");
     } else if (view == CAST_LINKS) {
-        if (cast_confirming()) text_at("Remove it?", 8, 24, C_POWER, &fonts::Font2);
-        else text_at("YouTube Attack", 8, 24, C_AMBER, &fonts::Font2);
-        draw_net_rows(46, 26, 3);
-        footer(cast_confirming() ? "OK remove   ` cancel" : "OK send   X del   E edit");
-    } else if (view == CAST_PAD) {
-        const char* brand = cast_tv_brand();
-        WifiPhase phase = wifi_remote_phase();
-        bool ready = phase == WIFI_PHASE_READY;
-        text_at(brand && brand[0] ? brand : "TV", 8, 22, C_AMBER, &fonts::Font0);
-        text_at(wifi_remote_status(), 118, 22, ready ? C_CYAN : C_DIM, &fonts::Font0);
-        if (phase == WIFI_PHASE_PIN) {
-            text_at("Pin on the TV", 8, 48, C_INK, &fonts::Font2);
-            char shown[16];
-            snprintf(shown, sizeof(shown), "%s_", wifi_remote_pin());
-            fill_r(8, 72, 160, 22, 4, C_CARD);
-            draw_r(8, 72, 160, 22, 4, C_AMBER);
-            text_at(shown, 16, 76, C_INK, &fonts::Font2);
-            footer("OK send    space IR OK");
+        top_bar(cast_confirming() ? "Apagar?" : "Vídeos");
+        draw_net_rows();
+        if (cast_confirming()) {
+            int x = hint(8, 100, "OK", "apaga");
+            hint(x, 100, "`", "cancela");
         } else {
-            if (pad_i < 0 || pad_i >= kPadN) pad_i = 0;
-            for (int i = 0; i < kPadN; ++i) {
-                bool on = !pad_ir && i == pad_i;
-                bool power = kPad[i].key == KEY_POWER;
-                const char* label = kPad[i].key == KEY_MENU ? "HOME" : kPad[i].label;
-                if (on && ready) {
-                    fill_r(kPad[i].x, kPad[i].y, kPad[i].w, kPad[i].h, 3, power ? C_POWER : C_AMBER);
-                } else {
-                    fill_r(kPad[i].x, kPad[i].y, kPad[i].w, kPad[i].h, 3, C_CARD);
-                    draw_r(kPad[i].x, kPad[i].y, kPad[i].w, kPad[i].h, 3, on ? C_AMBER : (power ? C_POWER : C_LINE));
-                }
-                uint16_t ink = C_DIM;
-                if (on && ready) ink = C_BG;
-                else if (ready) ink = power ? C_POWER : C_INK;
-                else if (on) ink = C_AMBER;
-                text_center(label, kPad[i].x + kPad[i].w / 2, kPad[i].y + kPad[i].h / 2, ink, &fonts::Font0);
-            }
-            if (pad_ir) fill_r(168, 58, 64, 44, 4, C_POWER);
-            else {
-                fill_r(168, 58, 64, 44, 4, C_CARD);
-                draw_r(168, 58, 64, 44, 4, C_POWER);
-            }
-            text_center("IR OK", 200, 70, pad_ir ? C_BG : C_POWER, &fonts::Font0);
-            text_center("space", 200, 84, pad_ir ? C_BG : C_DIM, &fonts::Font0);
-            footer("OK = Wi-Fi   space = IR");
+            int x = hint(8, 100, "OK", "envia");
+            x = hint(x, 100, "X", "apaga");
+            hint(x, 100, "E", "edita");
         }
     } else if (view == CAST_KEY || view == CAST_URL || view == CAST_LABEL) {
-        const char* title = "Password";
-        const char* hint = ssid;
-        const char* foot = "OK join    ` back";
+        const char* title = "Senha do Wi-Fi";
+        const char* under = ssid;
+        const char* ok = "entra";
         if (view == CAST_URL) {
-            title = cast_editing() ? "Change link" : "YouTube link";
-            hint = "Address or video id";
-            foot = "OK next    ` back";
+            title = cast_editing() ? "Trocar o link" : "Link do YouTube";
+            under = "Endereço ou código do vídeo";
+            ok = "segue";
         } else if (view == CAST_LABEL) {
-            title = "Video name";
-            hint = "Saved on this device";
-            foot = "OK save    ` back";
+            title = "Nome do vídeo";
+            under = "Fica guardado no aparelho";
+            ok = "salva";
         }
-        text_at(title, 8, 28, C_AMBER, &fonts::Font2);
-        if (hint && hint[0]) text_at(hint, 8, 48, C_CYAN, &fonts::Font0);
+        top_bar(view == CAST_KEY ? "Wi-Fi" : "Vídeos");
+        text_at(title, 8, 19, C_ACC, F_S);
+        char shown[100];
+        clip_text(shown, sizeof(shown), under, 36);
+        text_at(shown, 8, 33, C_DIM, F_S);
         const char* field = cast_field();
         if (!field) field = "";
         int n = (int)strlen(field);
-        const char* show = n > 32 ? field + (n - 32) : field;
-        char line[40];
-        snprintf(line, sizeof(line), "%s_", show);
-        fill_r(8, 68, 224, 22, 4, C_CARD);
-        draw_r(8, 68, 224, 22, 4, C_AMBER);
-        text_at(line, 14, 72, C_INK, &fonts::Font0);
+        const char* tail = n > 34 ? field + (n - 34) : field;
+        char typed[40];
+        snprintf(typed, sizeof(typed), "%s_", tail);
+        fill_r(8, 50, 224, 24, 4, C_CARD);
+        draw_r(8, 50, 224, 24, 4, C_ACC);
+        text_at(typed, 14, 56, C_INK, F_S);
         if (view == CAST_URL) {
-            const char* err = cast_detail();
-            if (err && !strcmp(err, "Not a video id")) text_at(err, 8, 100, C_POWER, &fonts::Font0);
-            else text_at("example: dQw4w9WgXcQ", 8, 100, C_DIM, &fonts::Font0);
+            if (!strcmp(note_text, "Link inválido")) text_at("Não achei um vídeo nesse link", 8, 80, C_RED, F_S);
+            else text_at("exemplo: dQw4w9WgXcQ", 8, 80, C_DIM, F_S);
         }
-        footer(foot);
+        int x = hint(8, 100, "OK", ok);
+        hint(x, 100, "`", "volta");
     } else {
-        const char* brand = cast_tv_brand();
-        text_center(brand && brand[0] ? brand : "TV", 120, 40, C_AMBER, &fonts::Font2);
-        text_center(cast_detail()[0] ? cast_detail() : "Sent", 120, 62, C_INK, &fonts::Font0);
-        text_center("If a prompt appears,", 120, 82, C_DIM, &fonts::Font0);
-        text_center("press space", 120, 96, C_CYAN, &fonts::Font0);
-        footer("space = OK on the TV");
+        char shown[90];
+        clip_text(shown, sizeof(shown), cast_tv_name(), 22);
+        top_bar(shown);
+        fill_r(6, 19, 228, 96, 6, C_CARD);
+        text_center(note_text[0] ? note_text : "Enviado", 120, 40, C_INK, F_L);
+        text_center("Se a TV pedir para confirmar,", 120, 68, C_DIM, F_S);
+        text_center("aperte Espaço: OK por IR", 120, 84, C_ACC, F_S);
     }
+    tab_bar(TAB_NET);
     paint_end();
 }
-
-static void draw_current() {
-    switch (screen) {
-        case SCR_BOOT: draw_boot(); break;
-        case SCR_REGION: draw_region(); break;
-        case SCR_HOME: draw_home(); break;
-        case SCR_SWEEP: draw_sweep(); break;
-        case SCR_POWER: draw_power(); break;
-        case SCR_REMOTE: draw_remote(); break;
-        case SCR_NAME: draw_name(); break;
-        case SCR_FAVS: draw_list("FAVS", storage_count(), fav_label, fav_sub, "OK open   Del delete"); break;
-        case SCR_BRANDS: draw_list("CONTROLS", here_count(), here_label, here_sub, "OK open   Tab SD"); break;
-        case SCR_SD: draw_list("SD", file_n, file_label, nullptr, "OK open   ` back"); break;
-        case SCR_SIGS: draw_list("FILE", sig_n, sig_label, sig_sub, "OK test   G save"); break;
-        case SCR_HELP: draw_help(); break;
-        case SCR_NET: draw_net(); break;
-    }
-}
-
 static uint32_t hex_le(const char* text) {
     uint32_t byte[4] = {0, 0, 0, 0};
     int n = 0;
@@ -1317,7 +1480,8 @@ static int alias_of(const char* name) {
 }
 
 static bool map_proto(const char* proto, uint8_t* id, uint8_t* bits) {
-    if (!strcmp(proto, "NEC") || !strcmp(proto, "NECext")) { *id = PROTO_NEC; *bits = 32; return true; }
+    if (!strcmp(proto, "NEC")) { *id = PROTO_NEC; *bits = 32; return true; }
+    if (!strcmp(proto, "NECext")) { *id = PROTO_NECEXT; *bits = 32; return true; }
     if (!strcmp(proto, "Samsung32")) { *id = PROTO_SAMSUNG; *bits = 32; return true; }
     if (!strcmp(proto, "SIRC")) { *id = PROTO_SONY; *bits = 12; return true; }
     if (!strcmp(proto, "SIRC15")) { *id = PROTO_SONY; *bits = 15; return true; }
@@ -1335,6 +1499,7 @@ static bool map_proto(const char* proto, uint8_t* id, uint8_t* bits) {
 static const char* proto_label(uint8_t id) {
     switch (id) {
         case PROTO_NEC: return "NEC";
+        case PROTO_NECEXT: return "NECEXT";
         case PROTO_SAMSUNG: return "SAMSUNG";
         case PROTO_SONY: return "SIRC";
         case PROTO_RC5: return "RC5";
@@ -1482,12 +1647,12 @@ static void load_sig_names() {
 static void scan_sd() {
     file_n = 0;
     if (strcmp(storage_status(), "SD+NVS") != 0) {
-        set_note("No SD");
+        set_note("Sem cartão SD");
         return;
     }
     File root = SD.open("/ir");
     if (!root) {
-        set_note("No /ir folder");
+        set_note("Sem a pasta /ir no cartão");
         return;
     }
     File entry = root.openNextFile();
@@ -1530,7 +1695,7 @@ static void scan_sd() {
         entry = root.openNextFile();
     }
     root.close();
-    if (file_n == 0) set_note("No .ir files");
+    if (file_n == 0) set_note("Nenhum arquivo .ir");
 }
 
 static void save_current_file() {
@@ -1555,13 +1720,15 @@ static void save_current_file() {
         ok = storage_add_raw(title, walk.raw, walk.raw_n, walk.raw_hz);
     }
     if (ok) {
-        set_note("Saved");
+        set_note("Salvo");
         blip(1040, 28);
     } else {
-        set_note(walk.parsed == 0 && !walk.got_raw ? "No codes" : "List full");
+        set_note(walk.parsed == 0 && !walk.got_raw ? "Sem códigos no arquivo" : "Lista de salvos cheia");
         blip(220, 30);
     }
 }
+
+// ---- What each screen does with a key ----
 
 static void move_list(int dir, int count) {
     if (count <= 0) return;
@@ -1574,40 +1741,154 @@ static void move_list(int dir, int count) {
     }
 }
 
-static void blast_push(const IrKey& key) {
-    char hex[20];
-    ir_format(key, hex, sizeof(hex));
-    if (blast_log_n < 6) {
-        strncpy(blast_log[blast_log_n], hex, 19);
-        blast_log[blast_log_n][19] = 0;
-        blast_log_n++;
-    } else {
-        memmove(blast_log[0], blast_log[1], 5 * 20);
-        strncpy(blast_log[5], hex, 19);
-        blast_log[5][19] = 0;
+static void back_to_more() {
+    screen = SCR_MORE;
+    list_sel = more_sel;
+    auto_on = false;
+    dirty = true;
+}
+
+static int tab_now() {
+    switch (screen) {
+        case SCR_REMOTE: return TAB_REMOTE;
+        case SCR_SWEEP: return TAB_SWEEP;
+        case SCR_NET: return cast_active() && cast_view() == CAST_PAD ? TAB_REMOTE : TAB_NET;
+        case SCR_NAME: return name_back == SCR_SWEEP ? TAB_SWEEP : TAB_REMOTE;
+        case SCR_POWER: return TAB_BLAST;
+        default: return TAB_MORE;
     }
 }
 
-static void blast_step() {
-    if (!blast_on || blast_n <= 0) return;
-    if (blast_i >= blast_n) blast_i = 0;
-    const IrKey& key = kBrands[blast_idx[blast_i]].key[KEY_POWER];
-    blast_push(key);
-    ir_send(key);
-    blast_i++;
+// Digits and Tab belong to a text field while one is open.
+static bool typing_now() {
+    if (screen == SCR_NAME) return true;
+    if (screen != SCR_NET || !cast_active()) return false;
+    if (cast_typing()) return true;
+    return cast_view() == CAST_PAD && wifi_remote_phase() == WIFI_PHASE_PIN;
+}
+
+static void switch_tab(int tab) {
+    auto_on = false;
+    blast_on = false;
+    bool wifi_pad = cast_active() && cast_view() == CAST_PAD;
+    if (tab == TAB_REMOTE) {
+        // While a Wi-Fi remote is open, that is the remote.
+        screen = wifi_pad ? SCR_NET : SCR_REMOTE;
+    } else if (tab == TAB_SWEEP) {
+        ensure_sweep();
+        screen = SCR_SWEEP;
+    } else if (tab == TAB_BLAST) {
+        blast_i = 0;
+        blast_code[0] = 0;
+        build_blast();
+        screen = SCR_POWER;
+    } else if (tab == TAB_NET) {
+        if (wifi_pad) cast_back();
+        screen = SCR_NET;
+    } else {
+        screen = SCR_MORE;
+        list_sel = more_sel;
+    }
     dirty = true;
+    blip(1400, 15);
+}
+
+static void ask_name(Screen from) {
+    strncpy(name_buf, remote_title(), sizeof(name_buf) - 1);
+    name_buf[sizeof(name_buf) - 1] = 0;
+    name_back = from;
+    screen = SCR_NAME;
+    dirty = true;
+    blip(1500, 14);
+}
+
+static void handle_remote(const Input& in) {
+    bool pad = tv_chosen() && !remote_is_raw();
+    if (pad && (in.vol_up || in.vol_down)) {
+        if (!vol_armed || millis() >= vol_at) {
+            send_id(in.vol_up ? KEY_VOL_UP : KEY_VOL_DOWN);
+            vol_at = millis() + (vol_armed ? 110 : 280);
+            vol_armed = true;
+        }
+    } else {
+        vol_armed = false;
+    }
+    if (!in.edge || !tv_chosen()) return;
+    if (remote_is_raw()) {
+        if (in.enter || in.space) {
+            const Favorite* fav = storage_at(rem_fav);
+            if (fav && fav->raw_count >= 2) {
+                ir_send_raw(fav->raw, fav->raw_count, fav->raw_hz);
+                blip(1700, 16);
+            }
+        }
+        return;
+    }
+    if (has_char(in, 's')) {
+        ask_name(SCR_REMOTE);
+        return;
+    }
+    int key = in.space ? KEY_OK : pad_key(in);
+    if (key >= 0) send_id(key);
+}
+
+static void handle_sweep(const Input& in) {
+    if (in.edge && has_char(in, 't')) {
+        if (probe == KEY_POWER) probe = KEY_MUTE;
+        else if (probe == KEY_MUTE) probe = KEY_VOL_UP;
+        else probe = KEY_POWER;
+        ensure_sweep();
+        dirty = true;
+    }
+    if (in.edge && (in.left || in.up)) {
+        auto_on = false;
+        int prev = find_probe(sweep_i < 0 ? 0 : sweep_i, -1);
+        if (prev >= 0) sweep_i = prev;
+        dirty = true;
+    } else if (in.edge && (in.right || in.down)) {
+        auto_on = false;
+        int next = find_probe(sweep_i < 0 ? -1 : sweep_i, 1);
+        if (next >= 0) sweep_i = next;
+        dirty = true;
+    }
+    if (in.edge && has_char(in, 'a')) {
+        auto_on = !auto_on;
+        auto_at = millis();
+        dirty = true;
+        if (auto_on) fire_current();
+    }
+    if (in.edge && (in.enter || in.space)) {
+        auto_on = false;
+        fire_current();
+    }
+    if (in.edge && has_char(in, 'g') && sweep_i >= 0 && sweep_i < kBrandCount) {
+        auto_on = false;
+        open_catalog(sweep_i);
+        blip(1500, 16);
+        return;
+    }
+    if (in.edge && has_char(in, 's') && sweep_i >= 0 && sweep_i < kBrandCount) {
+        auto_on = false;
+        use_catalog(sweep_i);
+        ask_name(SCR_SWEEP);
+        return;
+    }
+    if (auto_on && millis() - auto_at >= auto_gap()) {
+        auto_at = millis();
+        int next = find_probe(sweep_i < 0 ? -1 : sweep_i, 1);
+        if (next >= 0) sweep_i = next;
+        fire_current();
+    }
 }
 
 static void handle_power(const Input& in) {
     if (in.edge && (in.esc || in.del)) {
-        blast_on = false;
-        go(SCR_HOME);
+        if (blast_on) {
+            blast_on = false;
+            dirty = true;
+            blip(980, 18);
+        }
         return;
-    }
-    if (in.edge && (in.left || in.right || in.up || in.down)) {
-        blast_sel ^= 1;
-        if (blast_on) blast_arm = blast_sel;
-        dirty = true;
     }
     if (in.edge && (in.enter || in.space)) {
         if (blast_on) {
@@ -1616,15 +1897,91 @@ static void handle_power(const Input& in) {
             blip(980, 18);
         } else {
             build_blast();
-            blast_arm = blast_sel;
             blast_i = 0;
-            blast_log_n = 0;
+            blast_code[0] = 0;
             blast_on = blast_n > 0;
             dirty = true;
             blip(1800, 16);
         }
     }
     if (blast_on) blast_step();
+}
+
+static void type_name(const Input& in) {
+    if (in.del && name_buf[0]) {
+        name_buf[strlen(name_buf) - 1] = 0;
+        dirty = true;
+        return;
+    }
+    if (in.enter) {
+        bool ok = false;
+        if (rem_fav >= 0) {
+            const Favorite* fav = storage_at(rem_fav);
+            if (fav && fav->kind == FAV_CUSTOM) ok = storage_add_custom(name_buf, fav->brand, fav->proto_name, fav->key);
+            else if (fav && fav->kind == FAV_CATALOG) ok = storage_add_catalog(name_buf, fav->catalog);
+            else if (fav && fav->kind == FAV_RAW) ok = storage_add_raw(name_buf, fav->raw, fav->raw_count, fav->raw_hz);
+        } else {
+            ok = storage_add_catalog(name_buf, rem_brand);
+        }
+        set_note(ok ? "Salvo" : "Lista de salvos cheia");
+        if (ok) blip(1040, 28);
+        screen = name_back;
+        dirty = true;
+        return;
+    }
+    for (int i = 0; i < in.nch && (int)strlen(name_buf) < kFavName - 1; ++i) {
+        char c = in.ch[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '-') {
+            int n = (int)strlen(name_buf);
+            name_buf[n] = c;
+            name_buf[n + 1] = 0;
+            dirty = true;
+        }
+    }
+}
+
+static void handle_more(const Input& in) {
+    if (!in.edge) return;
+    if (in.up || in.down) {
+        move_list(in.down ? 1 : -1, kMoreN);
+        more_sel = list_sel;
+        return;
+    }
+    if (!(in.enter || in.space)) return;
+    more_sel = list_sel;
+    switch (list_sel) {
+        case MORE_FAVS: go(SCR_FAVS); break;
+        case MORE_BRANDS: go(SCR_BRANDS); break;
+        case MORE_REGION:
+            first_run = false;
+            screen = SCR_REGION;
+            list_sel = region_index(storage_region());
+            dirty = true;
+            break;
+        case MORE_SOUND:
+            storage_set_sound(!storage_sound());
+            if (storage_sound()) blip(1400, 18);
+            dirty = true;
+            break;
+        default:
+            help_top = 0;
+            go(SCR_HELP);
+            break;
+    }
+}
+
+// Removing a favorite moves the ones after it up one place.
+static void drop_fav(int index) {
+    if (!storage_remove(index)) return;
+    if (rem_fav == index) {
+        forget_tv();
+    } else if (rem_fav > index) {
+        rem_fav--;
+        storage_set_last(2, (uint8_t)rem_fav);
+    }
+    if (list_sel >= storage_count() && list_sel > 0) list_sel--;
+    dirty = true;
+    blip(400, 20);
 }
 
 static int ir_for_brand(const char* brand) {
@@ -1638,103 +1995,58 @@ static int ir_for_brand(const char* brand) {
 static void enter_net() {
     cast_enter();
     blip(1400, 16);
-    go(SCR_NET);
+    dirty = true;
 }
 
 static void leave_net() {
     cast_leave();
-    if (net_bare) {
-        net_bare = false;
-        canvas_ok = canvas.createSprite(240, 135);
-    }
-    go(SCR_HOME);
+    set_note("Wi-Fi desligado");
 }
 
+// OK by infrared, for a prompt the TV shows before the Wi-Fi remote is allowed.
 static void net_ir_ok() {
     int index = ir_for_brand(cast_tv_brand());
     if (index < 0) {
-        set_note("No IR remote");
+        set_note("Sem controle IR desta marca");
         blip(220, 30);
         return;
     }
     ir_send(kBrands[index].key[KEY_OK]);
-    set_note("OK sent");
+    set_note("OK por infravermelho");
     blip(1700, 16);
 }
 
+// The infrared remote of the brand of the TV found on the network.
 static void net_open_remote() {
     int index = ir_for_brand(cast_tv_brand());
     if (index < 0) {
-        set_note("No IR remote");
+        set_note("Sem controle IR desta marca");
         blip(220, 30);
         return;
     }
+    if (cast_view() == CAST_PAD) cast_back();
     open_catalog(index);
 }
 
-static void send_ir_ok() {
-    int index = ir_for_brand(cast_tv_brand());
-    if (index < 0) {
-        set_note("No IR remote");
-        blip(220, 30);
-        return;
-    }
-    ir_send(kBrands[index].key[KEY_OK]);
-    set_note("IR OK");
-    blip(1700, 12);
-}
-
 static void send_wifi_key(int key, bool quiet) {
-    pad_ir = false;
-    focus_key(key);
-    dirty = true;
-    WifiPhase phase = wifi_remote_phase();
-    if (phase == WIFI_PHASE_READY && wifi_remote_send(key)) {
-        if (!quiet) set_note("Sent");
+    press(key);
+    if (wifi_remote_send(key)) {
         blip(1700, 12);
         return;
     }
-    if (!quiet) {
-        if (phase == WIFI_PHASE_WAIT || phase == WIFI_PHASE_ALLOW) set_note("Wait for the TV");
-        else if (phase == WIFI_PHASE_IR) set_note("No Wi-Fi remote");
-        else set_note("No reply");
-    }
+    if (!quiet) set_note("Tecla não enviada");
     blip(220, 20);
 }
 
-static bool pad_is_rightmost(int index) {
-    if (index < 0 || index >= kPadN) return false;
-    int row = kPad[index].row;
-    int col = kPad[index].col;
-    for (int i = 0; i < kPadN; ++i) {
-        if (kPad[i].row == row && kPad[i].col > col) return false;
-    }
-    return true;
-}
-
-static void move_wifi_pad(int drow, int dcol) {
-    if (pad_ir) {
-        if (dcol > 0 && drow == 0) return;
-        pad_ir = false;
-        focus_key(KEY_RIGHT);
-        if (dcol < 0) move_focus(0, -1);
-        else if (drow) move_focus(drow, 0);
-        dirty = true;
-        return;
-    }
-    if (dcol > 0 && pad_is_rightmost(pad_i)) {
-        int row = kPad[pad_i].row;
-        if (row >= 1 && row <= 3) {
-            pad_ir = true;
-            dirty = true;
-            return;
-        }
-    }
-    move_focus(drow, dcol);
-}
-
 static void handle_wifi_pad(const Input& in) {
-    if (in.vol_up || in.vol_down) {
+    // Keys go out in the background. This is the late answer for one that failed.
+    if (wifi_remote_failed()) {
+        set_note("Sem resposta da TV");
+        blip(220, 20);
+    }
+    WifiPhase phase = wifi_remote_phase();
+    bool ready = phase == WIFI_PHASE_READY;
+    if (ready && (in.vol_up || in.vol_down)) {
         if (!vol_armed || millis() >= vol_at) {
             send_wifi_key(in.vol_up ? KEY_VOL_UP : KEY_VOL_DOWN, vol_armed);
             vol_at = millis() + (vol_armed ? 110 : 280);
@@ -1744,13 +2056,13 @@ static void handle_wifi_pad(const Input& in) {
         vol_armed = false;
     }
     if (!in.edge) return;
-    if (wifi_remote_phase() == WIFI_PHASE_PIN) {
-        if (in.esc) {
-            cast_back();
-            return;
-        }
+    if (in.esc) {
+        cast_back();
+        return;
+    }
+    if (phase == WIFI_PHASE_PIN) {
         if (in.space) {
-            send_ir_ok();
+            net_ir_ok();
             return;
         }
         if (in.del) {
@@ -1759,16 +2071,11 @@ static void handle_wifi_pad(const Input& in) {
             return;
         }
         if (in.enter) {
-            if (wifi_remote_submit_pin()) set_note("Pin sent");
-            else set_note("4 digits");
+            set_note(wifi_remote_submit_pin() ? "PIN enviado" : "O PIN tem 4 números ou mais");
             return;
         }
         for (int i = 0; i < in.nch; ++i) wifi_remote_type(in.ch[i]);
         dirty = true;
-        return;
-    }
-    if (in.esc || in.del) {
-        cast_back();
         return;
     }
     if (has_char(in, 'g')) {
@@ -1776,28 +2083,20 @@ static void handle_wifi_pad(const Input& in) {
         return;
     }
     if (in.space) {
-        send_ir_ok();
+        net_ir_ok();
         return;
     }
-    if (in.up) move_wifi_pad(-1, 0);
-    else if (in.down) move_wifi_pad(1, 0);
-    else if (in.left) move_wifi_pad(0, -1);
-    else if (in.right) move_wifi_pad(0, 1);
-    else if (in.enter) {
-        if (pad_ir) send_ir_ok();
-        else if (pad_i >= 0 && pad_i < kPadN) send_wifi_key(kPad[pad_i].key, false);
-    } else if (has_char(in, 'p')) send_wifi_key(KEY_POWER, false);
-    else if (has_char(in, 'm')) send_wifi_key(KEY_MUTE, false);
-    else if (has_char(in, 'n')) send_wifi_key(KEY_CH_UP, false);
-    else if (has_char(in, 'b')) send_wifi_key(KEY_CH_DOWN, false);
-    else if (has_char(in, 's')) send_wifi_key(KEY_SOURCE, false);
-    else if (has_char(in, 'h')) send_wifi_key(KEY_MENU, false);
-    else if (has_char(in, 'x')) send_wifi_key(KEY_BACK, false);
+    if (!ready) return;
+    int key = pad_key(in);
+    if (key >= 0) send_wifi_key(key, false);
 }
 
 static void handle_net(const Input& in) {
-    CastView early = cast_view();
-    if (early == CAST_PAD) {
+    if (!cast_active()) {
+        if (in.edge && (in.enter || in.space)) enter_net();
+        return;
+    }
+    if (cast_view() == CAST_PAD) {
         handle_wifi_pad(in);
         return;
     }
@@ -1826,7 +2125,7 @@ static void handle_net(const Input& in) {
         net_ir_ok();
         return;
     }
-    if (has_char(in, 'w') || in.tab) {
+    if (has_char(in, 'w')) {
         cast_ask_wifi();
         return;
     }
@@ -1858,22 +2157,6 @@ static void handle_net(const Input& in) {
         if (!cast_back()) leave_net();
         return;
     }
-    if (view == CAST_TV) {
-        int pick = -1;
-        if (has_char(in, '1')) pick = 0;
-        if (has_char(in, '2')) pick = 1;
-        if (has_char(in, '3')) pick = 2;
-        if (has_char(in, '4')) pick = 3;
-        if (pick >= 0) {
-            cast_choose(pick);
-            if (cast_accept() == CAST_OPEN_IR) net_open_remote();
-            else if (cast_view() == CAST_PAD) {
-                pad_ir = false;
-                focus_key(KEY_OK);
-            }
-            return;
-        }
-    }
     if (view == CAST_TV && (in.left || in.right || in.up || in.down)) {
         cast_move_xy(in.right ? 1 : (in.left ? -1 : 0), in.down ? 1 : (in.up ? -1 : 0));
         return;
@@ -1887,218 +2170,39 @@ static void handle_net(const Input& in) {
         return;
     }
     if (in.enter || (in.space && !on_set)) {
-        CastView before = cast_view();
         if (cast_accept() == CAST_OPEN_IR) net_open_remote();
-        else if (before != CAST_PAD && cast_view() == CAST_PAD) {
-            pad_ir = false;
-            focus_key(KEY_OK);
-        }
     }
 }
 
-static void handle_home(const Input& in) {
-    if (!in.edge) return;
-    if (in.left || in.up) {
-        home_sel = (home_sel + kHomeN - 1) % kHomeN;
-        dirty = true;
-    } else if (in.right || in.down) {
-        home_sel = (home_sel + 1) % kHomeN;
-        dirty = true;
-    }
-    int pick = -1;
-    if (has_char(in, 'r')) {
-        region_from_home = true;
-        list_sel = region_index(storage_region());
-        screen = SCR_REGION;
-        dirty = true;
-        return;
-    }
-    if (has_char(in, '1')) pick = 0;
-    if (has_char(in, '2')) pick = 1;
-    if (has_char(in, '3')) pick = 2;
-    if (has_char(in, '4')) pick = 3;
-    if (has_char(in, '5')) pick = 4;
-    if (has_char(in, '6')) pick = 5;
-    if (in.enter) pick = home_sel;
-    if (pick == 0) {
-        enter_net();
-    } else if (pick == 1) {
-        sweep_i = -1;
-        last_shot = -1;
-        probe = KEY_POWER;
-        auto_on = false;
-        ensure_sweep();
-        go(SCR_SWEEP);
-    } else if (pick == 2) {
-        blast_on = false;
-        blast_i = 0;
-        build_blast();
-        go(SCR_POWER);
-    } else if (pick == 3) {
-        go(SCR_FAVS);
-    } else if (pick == 4) {
-        go(SCR_BRANDS);
-    } else if (pick == 5) {
-        help_top = 0;
-        screen = SCR_HELP;
-        dirty = true;
-    }
-}
-
-static void handle_sweep(const Input& in) {
-    if (in.edge && (in.esc || in.del)) {
-        auto_on = false;
-        go(SCR_HOME);
-        return;
-    }
-    if (in.edge && in.tab) {
-        if (probe == KEY_POWER) probe = KEY_MUTE;
-        else if (probe == KEY_MUTE) probe = KEY_VOL_UP;
-        else probe = KEY_POWER;
-        ensure_sweep();
-        dirty = true;
-    }
-    if (in.edge && (in.left || in.up)) {
-        auto_on = false;
-        int prev = find_probe(sweep_i < 0 ? 0 : sweep_i, -1);
-        if (prev >= 0) sweep_i = prev;
-        dirty = true;
-    } else if (in.edge && (in.right || in.down)) {
-        auto_on = false;
-        int next = find_probe(sweep_i < 0 ? -1 : sweep_i, 1);
-        if (next >= 0) sweep_i = next;
-        dirty = true;
-    }
-    if (in.edge && has_char(in, 'a')) {
-        auto_on = !auto_on;
-        auto_at = millis();
-        dirty = true;
-        if (auto_on) fire_current();
-    }
-    if (in.edge && (in.enter || in.space)) {
-        auto_on = false;
-        fire_current();
-    }
-    if (in.edge && has_char(in, 'g') && sweep_i >= 0) {
-        auto_on = false;
-        open_catalog(sweep_i);
-        return;
-    }
-    if (in.edge && has_char(in, 's') && sweep_i >= 0 && sweep_i < kBrandCount) {
-        auto_on = false;
-        rem_fav = -1;
-        rem_brand = sweep_i;
-        strncpy(name_buf, kBrands[sweep_i].name, sizeof(name_buf) - 1);
-        name_buf[sizeof(name_buf) - 1] = 0;
-        name_back = SCR_SWEEP;
-        screen = SCR_NAME;
-        dirty = true;
-        blip(1500, 16);
-        return;
-    }
-    if (auto_on && millis() - auto_at >= auto_gap()) {
-        auto_at = millis();
-        int next = find_probe(sweep_i < 0 ? -1 : sweep_i, 1);
-        if (next >= 0) sweep_i = next;
-        fire_current();
-    }
-}
-
-static void type_name(const Input& in) {
-    if (in.del && name_buf[0]) {
-        name_buf[strlen(name_buf) - 1] = 0;
-        dirty = true;
-        return;
-    }
-    if (in.enter) {
-        bool ok = false;
-        if (rem_fav >= 0) {
-            const Favorite* fav = storage_at(rem_fav);
-            if (fav && fav->kind == FAV_CUSTOM) ok = storage_add_custom(name_buf, fav->brand, fav->proto_name, fav->key);
-            else if (fav && fav->kind == FAV_CATALOG) ok = storage_add_catalog(name_buf, fav->catalog);
-            else if (fav && fav->kind == FAV_RAW) ok = storage_add_raw(name_buf, fav->raw, fav->raw_count, fav->raw_hz);
-        } else {
-            ok = storage_add_catalog(name_buf, rem_brand);
-        }
-        set_note(ok ? "Saved" : "List full");
-        if (ok) blip(1040, 28);
-        screen = name_back;
-        dirty = true;
-        return;
-    }
-    for (int i = 0; i < in.nch && (int)strlen(name_buf) < kFavName - 1; ++i) {
-        char c = in.ch[i];
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '-') {
-            int n = (int)strlen(name_buf);
-            name_buf[n] = c;
-            name_buf[n + 1] = 0;
-            dirty = true;
-        }
-    }
-}
-
-static void handle_remote(const Input& in) {
-    if (in.vol_up || in.vol_down) {
-        if (!vol_armed || millis() >= vol_at) {
-            send_id(in.vol_up ? KEY_VOL_UP : KEY_VOL_DOWN);
-            vol_at = millis() + (vol_armed ? 110 : 280);
-            vol_armed = true;
-        }
-    } else {
-        vol_armed = false;
-    }
-    if (!in.edge) return;
-    if (in.esc || in.del) {
-        screen = back_to;
-        dirty = true;
-        return;
-    }
-    if (remote_is_raw()) {
-        if (in.enter || in.space) {
-            const Favorite* fav = storage_at(rem_fav);
-            if (fav && fav->raw_count >= 2) {
-                ir_send_raw(fav->raw, fav->raw_count, fav->raw_hz);
-                blip(1700, 16);
-            }
-        }
-        return;
-    }
-    if (in.up) { move_focus(-1, 0); return; }
-    if (in.down) { move_focus(1, 0); return; }
-    if (in.left) { move_focus(0, -1); return; }
-    if (in.right) { move_focus(0, 1); return; }
-    if (in.enter || in.space) {
-        if (pad_i >= 0 && pad_i < kPadN) send_id(kPad[pad_i].key);
-        return;
-    }
-    if (has_char(in, 'p')) send_id(KEY_POWER);
-    else if (has_char(in, 'm')) send_id(KEY_MUTE);
-    else if (has_char(in, 'n')) send_id(KEY_CH_UP);
-    else if (has_char(in, 'b')) send_id(KEY_CH_DOWN);
-    else if (has_char(in, 's')) send_id(KEY_SOURCE);
-    else if (has_char(in, 'h')) send_id(KEY_MENU);
-    else if (has_char(in, 'x')) send_id(KEY_BACK);
-    else if (has_char(in, 'g')) {
-        strncpy(name_buf, remote_title(), sizeof(name_buf) - 1);
-        name_buf[sizeof(name_buf) - 1] = 0;
-        name_back = SCR_REMOTE;
-        screen = SCR_NAME;
-        dirty = true;
-        blip(1500, 14);
+static void draw_current() {
+    switch (screen) {
+        case SCR_BOOT: draw_boot(); break;
+        case SCR_REGION: draw_list("Região", kRegionN, region_label, region_sub, "", hints_region); break;
+        case SCR_REMOTE: draw_remote(); break;
+        case SCR_SWEEP: draw_sweep(); break;
+        case SCR_NET: draw_net(); break;
+        case SCR_MORE: draw_list("Mais", kMoreN, more_label, more_sub, "", hints_more); break;
+        case SCR_POWER: draw_power(); break;
+        case SCR_NAME: draw_name(); break;
+        case SCR_FAVS: draw_list("Salvos", storage_count(), fav_label, fav_sub, "Nenhuma TV salva ainda", hints_favs); break;
+        case SCR_BRANDS: draw_list("Marcas", here_count(), here_label, here_sub, "Nenhuma marca nesta região", hints_brands); break;
+        case SCR_SD: draw_list("Cartão SD", file_n, file_label, nullptr, "Nenhum arquivo .ir em /ir", hints_sd); break;
+        case SCR_SIGS: draw_list("Arquivo", sig_n, sig_label, sig_sub, "Arquivo sem sinais", hints_sigs); break;
+        case SCR_HELP: draw_help(); break;
     }
 }
 
 void ui_begin() {
-    C_BG = M5Cardputer.Display.color565(11, 11, 14);
-    C_CARD = M5Cardputer.Display.color565(24, 24, 31);
-    C_INK = M5Cardputer.Display.color565(244, 244, 242);
-    C_DIM = M5Cardputer.Display.color565(142, 142, 153);
-    C_AMBER = M5Cardputer.Display.color565(255, 107, 0);
-    C_CYAN = M5Cardputer.Display.color565(0, 212, 255);
-    C_LINE = M5Cardputer.Display.color565(42, 42, 52);
-    C_POWER = M5Cardputer.Display.color565(255, 77, 26);
+    C_BG = M5Cardputer.Display.color565(16, 24, 32);
+    C_CARD = M5Cardputer.Display.color565(34, 48, 60);
+    C_LINE = M5Cardputer.Display.color565(52, 72, 90);
+    C_INK = M5Cardputer.Display.color565(242, 244, 247);
+    C_DIM = M5Cardputer.Display.color565(159, 179, 200);
+    C_ACC = M5Cardputer.Display.color565(88, 196, 220);
+    C_RED = M5Cardputer.Display.color565(229, 72, 77);
     canvas.setColorDepth(16);
     canvas_ok = canvas.createSprite(240, 135);
+    load_last_tv();
     boot_at = millis();
     dirty = true;
 }
@@ -2108,53 +2212,76 @@ void ui_loop() {
     poll(in);
     if (in.edge && in.ctrl && has_char(in, 'm')) {
         storage_set_sound(!storage_sound());
-        set_note(storage_sound() ? "Sound" : "Muted");
+        set_note(storage_sound() ? "Som ligado" : "Som desligado");
         if (storage_sound()) blip(1400, 18);
         return;
     }
+    // 1 to 4 and Tab change the tab from anywhere, except inside a text field.
+    if (in.edge && screen != SCR_BOOT && !typing_now()) {
+        int tab = -1;
+        if (has_char(in, '1')) tab = TAB_REMOTE;
+        else if (has_char(in, '2')) tab = TAB_SWEEP;
+        else if (has_char(in, '3')) tab = TAB_BLAST;
+        else if (has_char(in, '4')) tab = TAB_NET;
+        else if (has_char(in, '5')) tab = TAB_MORE;
+        else if (in.tab) tab = (tab_now() + 1) % TAB_COUNT;
+        if (tab >= 0) {
+            switch_tab(tab);
+            return;
+        }
+    }
     switch (screen) {
         case SCR_BOOT:
-            if (in.edge || millis() - boot_at >= 2600) {
-                list_sel = region_index(storage_region());
-                region_from_home = false;
-                screen = SCR_REGION;
+            if (in.edge || millis() - boot_at >= 1800) {
+                // No region yet means a first start: ask once, then the remote.
+                first_run = storage_region() == 0;
+                if (first_run) {
+                    screen = SCR_REGION;
+                    list_sel = 0;  // Brasil
+                } else {
+                    screen = SCR_REMOTE;
+                }
             }
             dirty = true;
             break;
         case SCR_REGION:
-            if (in.edge && (in.esc || in.del) && region_from_home) go(SCR_HOME);
-            else if (in.edge && (in.up || in.down)) move_list(in.down ? 1 : -1, 6);
-            else if (in.edge && (in.enter || in.space)) {
+            if (in.edge && (in.esc || in.del)) {
+                if (first_run) go(SCR_REMOTE);
+                else back_to_more();
+                first_run = false;
+            } else if (in.edge && (in.up || in.down)) {
+                move_list(in.down ? 1 : -1, kRegionN);
+            } else if (in.edge && (in.enter || in.space)) {
                 storage_set_region(kRegionBit[list_sel]);
-                screen = SCR_HOME;
-                list_sel = 0;
-                dirty = true;
+                sweep_i = -1;
+                if (first_run) go(SCR_REMOTE);
+                else back_to_more();
+                first_run = false;
             }
             break;
-        case SCR_HOME: handle_home(in); break;
-        case SCR_NET: handle_net(in); break;
-        case SCR_SWEEP: handle_sweep(in); break;
-        case SCR_POWER: handle_power(in); break;
         case SCR_REMOTE: handle_remote(in); break;
+        case SCR_SWEEP: handle_sweep(in); break;
+        case SCR_NET: handle_net(in); break;
+        case SCR_MORE: handle_more(in); break;
+        case SCR_POWER: handle_power(in); break;
         case SCR_NAME:
             if (in.edge && in.esc) {
                 screen = name_back;
                 dirty = true;
-            } else if (in.edge) type_name(in);
+            } else if (in.edge) {
+                type_name(in);
+            }
             break;
         case SCR_FAVS:
-            if (in.edge && (in.esc || (in.del && storage_count() == 0))) go(SCR_HOME);
-            else if (in.edge && in.del && storage_count() > 0) {
-                storage_remove(list_sel);
-                if (list_sel >= storage_count() && list_sel > 0) list_sel--;
-                dirty = true;
-                blip(400, 20);
-            } else if (in.edge && (in.up || in.down)) move_list(in.down ? 1 : -1, storage_count());
+            if (in.edge && in.esc) back_to_more();
+            else if (in.edge && in.del && storage_count() > 0) drop_fav(list_sel);
+            else if (in.edge && in.del) back_to_more();
+            else if (in.edge && (in.up || in.down)) move_list(in.down ? 1 : -1, storage_count());
             else if (in.edge && in.enter && storage_count() > 0) open_fav(list_sel);
             break;
         case SCR_BRANDS:
-            if (in.edge && (in.esc || in.del)) go(SCR_HOME);
-            else if (in.edge && in.tab) {
+            if (in.edge && (in.esc || in.del)) back_to_more();
+            else if (in.edge && has_char(in, 'd')) {
                 scan_sd();
                 go(SCR_SD);
             } else if (in.edge && (in.up || in.down)) move_list(in.down ? 1 : -1, here_count());
@@ -2178,30 +2305,27 @@ void ui_loop() {
                 walk.index = list_sel;
                 walk_file(sig_path, &walk, false);
                 blip(walk.sent ? 1700 : 220, walk.sent ? 16 : 30);
-                if (!walk.sent) set_note("Not sent");
-            } else if (in.edge && has_char(in, 'g')) save_current_file();
+                if (!walk.sent) set_note("Não enviado");
+            } else if (in.edge && has_char(in, 's')) save_current_file();
             break;
-        case SCR_HELP: {
-            const int n = (int)(sizeof(kHelp) / sizeof(kHelp[0]));
-            const int rows = 8;
+        case SCR_HELP:
             if (in.edge && (in.esc || in.del)) {
-                screen = SCR_HOME;
-                dirty = true;
-            } else if (in.edge && in.down && help_top + rows < n) {
-                help_top += 4;
-                if (help_top > n - rows) help_top = n - rows;
-                if (help_top < 0) help_top = 0;
+                back_to_more();
+            } else if (in.edge && in.down && help_top + kHelpRows < kHelpN) {
+                help_top += 3;
                 dirty = true;
             } else if (in.edge && in.up && help_top > 0) {
-                help_top -= 4;
-                if (help_top < 0) help_top = 0;
+                help_top -= 3;
                 dirty = true;
             }
             break;
-        }
     }
     if (note[0] && millis() > note_until) {
         note[0] = 0;
+        dirty = true;
+    }
+    if (lit_key >= 0 && millis() - lit_at >= 170) {
+        lit_key = -1;
         dirty = true;
     }
     if (cast_active()) {
@@ -2215,6 +2339,7 @@ void ui_loop() {
             if (view != shown_view) {
                 shown_view = view;
                 shown = -1000;
+                dirty = true;
             }
             if (view == CAST_SEEK) {
                 static uint32_t waved = 0;
@@ -2228,7 +2353,6 @@ void ui_loop() {
             }
         }
     }
-    if (screen == SCR_POWER && blast_on) dirty = true;
     if (screen == SCR_SWEEP && (auto_on || (shot_at && millis() - shot_at < 480))) {
         static uint32_t painted = 0;
         if (millis() - painted > 80) {

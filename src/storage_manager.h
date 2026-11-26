@@ -38,5 +38,10 @@ bool storage_sound();
 void storage_set_sound(bool on);
 uint8_t storage_region();
 void storage_set_region(uint8_t region);
+// The set the remote opens on after power-up.
+// kind: 0 none, 1 a catalog brand, 2 a favorite. index: its position.
+uint8_t storage_last_kind();
+uint8_t storage_last_index();
+void storage_set_last(uint8_t kind, uint8_t index);
 const char* storage_status();
 bool storage_sd_ready();

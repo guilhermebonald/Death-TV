@@ -13,6 +13,8 @@ static Favorite g_favs[kFavMax];
 static int g_count = 0;
 static bool g_sound = false;
 static uint8_t g_region = 0;
+static uint8_t g_last_kind = 0;
+static uint8_t g_last_index = 0;
 static bool g_sd = false;
 static bool g_sd_tried = false;
 static char g_status[16] = "NVS";
@@ -52,6 +54,8 @@ static void nvs_read() {
     if (!prefs.begin("irblade", true)) return;
     g_sound = prefs.getUChar("beep", 0) != 0;
     g_region = prefs.getUChar("reg", 0);
+    g_last_kind = prefs.getUChar("lk", 0);
+    g_last_index = prefs.getUChar("li", 0);
     g_count = prefs.getUChar("n", 0);
     if (g_count < 0 || g_count > kFavMax) g_count = 0;
     if (prefs.getBytesLength("fav") == sizeof(g_favs)) {
@@ -306,6 +310,22 @@ uint8_t storage_region() { return g_region; }
 void storage_set_region(uint8_t region) {
     g_region = region;
     nvs_write();
+}
+
+uint8_t storage_last_kind() { return g_last_kind; }
+
+uint8_t storage_last_index() { return g_last_index; }
+
+// Its own two keys, so picking a TV does not rewrite the whole favorites blob.
+void storage_set_last(uint8_t kind, uint8_t index) {
+    if (kind == g_last_kind && index == g_last_index) return;
+    g_last_kind = kind;
+    g_last_index = index;
+    Preferences prefs;
+    if (!prefs.begin("irblade", false)) return;
+    prefs.putUChar("lk", kind);
+    prefs.putUChar("li", index);
+    prefs.end();
 }
 
 const char* storage_status() {

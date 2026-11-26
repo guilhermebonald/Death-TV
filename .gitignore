@@ -4,3 +4,7 @@
 *.elf
 *.map
 .DS_Store
+firmware/*.bin
+preview/sim/obj/
+preview/sim/out/
+preview/sim/*.exe

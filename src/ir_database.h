@@ -27,6 +27,8 @@ enum Proto : uint8_t {
     PROTO_JVC = 8,
     PROTO_PIONEER = 9,
     PROTO_SHARP = 10,
+    // NECext de Flipper: 16 bits de direccion y 16 de comando, sin inversos.
+    PROTO_NECEXT = 11,
 };
 
 enum KeyId : uint8_t {
@@ -389,6 +391,7 @@ static const Brand kBrands[] PROGMEM = {
 #include "ir_more.inc"
 #include "ir_more2.inc"
 #include "ir_irdb.inc"
+#include "ir_brasil.inc"
 };
 
 static constexpr int kBrandCount = (int)(sizeof(kBrands) / sizeof(kBrands[0]));
