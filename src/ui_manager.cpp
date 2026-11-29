@@ -23,7 +23,7 @@
 // Screen text is Portuguese, so the fonts are the ones that carry accents.
 
 static const char kName[] = "DEATH TV";
-static const char kVersion[] = "1.2.0";
+static const char kVersion[] = "1.3.0";
 
 enum Screen : uint8_t {
     SCR_BOOT = 0,
@@ -355,7 +355,7 @@ static void test_cmd(char* line) {
             else if (!strcmp(t, "esc")) c = '`';
             else if (strlen(t) == 1) c = t[0];
             if (!c) continue;
-            if (c == '`') in.esc = true;
+            if (c == '`' || c == 0x1B) in.esc = true;
             if (held_n < 8) held[held_n++] = c;
             if (in.nch < 6) in.ch[in.nch++] = c;
             if (c == ';') in.up = true;
@@ -430,7 +430,7 @@ static void poll(Input& in) {
             in.space = true;
             continue;
         }
-        if (c == '`') in.esc = true;
+        if (c == '`' || c == 0x1B) in.esc = true;
         if (held_n < 8) held[held_n++] = c;
         if (in.nch < 6) in.ch[in.nch++] = c;
         if (c == ';') in.up = true;
@@ -1405,14 +1405,25 @@ static void mark_ir(int x, int y, uint16_t color) {
     line(x + 12, y + 16, x + 22, y + 19, color);
 }
 
-// The four things to do with a TV that was found, in the order cast_net lists them.
+// The things to do with a TV that was found, in the order cast_net lists them.
 static void draw_tv_actions(int sel) {
-    static const char* const title[4] = {"Controle Wi-Fi", "Rickroll", "Enviar vídeo", "Controle IR"};
-    for (int i = 0; i < 4; ++i) {
+    int count = cast_count();
+    bool wifi_ok = count >= 4;
+    int top_y = 19;
+    int row_h = 48;
+    int h = 44;
+    if (!wifi_ok) {
+        text_center("Esta TV só aceita infravermelho", 120, 24, C_DIM, F_S);
+        top_y = 34;
+        row_h = 42;
+        h = 38;
+    }
+    for (int i = 0; i < count; ++i) {
+        CastRow item;
+        cast_row(i, &item);
         int x = 8 + (i % 2) * 114;
-        int y = 19 + (i / 2) * 48;
+        int y = top_y + (i / 2) * row_h;
         const int w = 110;
-        const int h = 44;
         bool on = i == sel;
         fill_r(x, y, w, h, 6, C_CARD);
         if (on) {
@@ -1420,10 +1431,10 @@ static void draw_tv_actions(int sel) {
             draw_r(x + 1, y + 1, w - 2, h - 2, 5, C_ACC);
         }
         int mx = x + (w - 28) / 2;
-        if (i == 0) mark_wifi(mx, y + 2, on ? C_ACC : C_DIM);
-        else if (i == 3) mark_ir(mx, y + 3, on ? C_ACC : C_DIM);
-        else mark_youtube(mx, y + 5);
-        text_center(title[i], x + w / 2, y + 34, on ? C_INK : C_DIM, F_S);
+        if (!strcmp(item.title, "Controle Wi-Fi")) mark_wifi(mx, y + 2, on ? C_ACC : C_DIM);
+        else if (!strcmp(item.title, "Controle IR")) mark_ir(mx, y + (wifi_ok ? 3 : 1), on ? C_ACC : C_DIM);
+        else mark_youtube(mx, y + (wifi_ok ? 5 : 3));
+        text_center(item.title, x + w / 2, y + (wifi_ok ? 34 : 29), on ? C_INK : C_DIM, F_S);
     }
 }
 
@@ -1450,13 +1461,15 @@ static void draw_wifi_pad() {
         char pin[16];
         snprintf(pin, sizeof(pin), "%s_", wifi_remote_pin());
         text_center(pin, 120, 72, C_INK, F_L);
-        text_center("OK envia    Espaço: OK por IR", 120, 100, C_DIM, F_S);
+        text_center("OK envia  Espaço: IR  ` volta", 120, 100, C_DIM, F_S);
+    } else if (phase == WIFI_PHASE_KEYGEN) {
+        draw_panel("Gerando chave", "Só na 1ª vez (aguarde)", "` volta", C_ACC);
     } else if (phase == WIFI_PHASE_ALLOW) {
-        draw_panel("Permita na TV", "A TV mostra um pedido na tela", "Espaço manda OK por infravermelho", C_ACC);
+        draw_panel("Permita na TV", "A TV mostra um pedido na tela", "Espaço: OK por IR    ` volta", C_ACC);
     } else if (phase == WIFI_PHASE_DOWN) {
-        draw_panel("Sem resposta", "A TV não respondeu pelo Wi-Fi", "G abre o controle por infravermelho", C_RED);
+        draw_panel("Sem resposta", "A TV não respondeu pelo Wi-Fi", "G abre IR    ` volta", C_RED);
     } else if (phase == WIFI_PHASE_IR) {
-        draw_panel("Só infravermelho", "Esta TV não tem controle Wi-Fi", "G abre o controle por infravermelho", C_INK);
+        draw_panel("Só infravermelho", "Esta TV não tem controle Wi-Fi", "G abre IR    ` volta", C_INK);
     } else {
         draw_panel("Conectando", "Falando com a TV pelo Wi-Fi", "` volta", C_INK);
     }
@@ -1484,7 +1497,7 @@ static void draw_net() {
     if (view == CAST_PAD) {
         top_bar("");
         draw_wifi_pad();
-        tab_bar(TAB_REMOTE);
+        tab_bar(TAB_NET);
         paint_end();
         return;
     }
@@ -1508,7 +1521,8 @@ static void draw_net() {
         clip_text(shown, sizeof(shown), ssid[0] ? ssid : "...", 26);
         text_center(shown, 120, 58, C_INK, F_L);
         bar(16, 76, 208, 10, cast_progress(), C_ACC);
-        hint(8, 100, "W", "outras redes");
+        int x = hint(8, 100, "W", "outras redes");
+        hint(x, 100, "`", "volta");
     } else if (view == CAST_FAIL) {
         top_bar("Wi-Fi");
         text_center("Não conectou", 120, 34, C_RED, F_L);
@@ -1517,7 +1531,8 @@ static void draw_net() {
         text_center(shown, 120, 56, C_INK, F_S);
         text_center(note_text[0] ? note_text : "Confira a senha", 120, 74, C_DIM, F_S);
         int x = hint(8, 100, "OK", "tenta de novo");
-        hint(x, 100, "W", "redes");
+        x = hint(x, 100, "W", "redes");
+        hint(x, 100, "`", "volta");
     } else if (view == CAST_SEEK) {
         top_bar("TVs");
         draw_search_waves((int)((millis() / 280) % 4));
@@ -1531,12 +1546,14 @@ static void draw_net() {
         text_center("A TV precisa estar ligada e", 120, 58, C_DIM, F_S);
         text_center("na mesma rede Wi-Fi", 120, 72, C_DIM, F_S);
         int x = hint(8, 100, "R", "procura de novo");
-        hint(x, 100, "W", "redes");
+        x = hint(x, 100, "W", "redes");
+        hint(x, 100, "`", "volta");
     } else if (view == CAST_LIST) {
         top_bar(note_text[0] ? note_text : "TVs");
         draw_net_rows();
         int x = hint(8, 100, "OK", "abre");
-        hint(x, 100, "R", "procura de novo");
+        x = hint(x, 100, "R", "procura de novo");
+        hint(x, 100, "`", "volta");
     } else if (view == CAST_TV) {
         char shown[90];
         clip_text(shown, sizeof(shown), cast_tv_name(), 22);
@@ -1551,7 +1568,8 @@ static void draw_net() {
         } else {
             int x = hint(8, 100, "OK", "envia");
             x = hint(x, 100, "X", "apaga");
-            hint(x, 100, "E", "edita");
+            x = hint(x, 100, "E", "edita");
+            hint(x, 100, "`", "volta");
         }
     } else if (view == CAST_KEY || view == CAST_URL || view == CAST_LABEL) {
         const char* title = "Senha do Wi-Fi";
@@ -1594,6 +1612,7 @@ static void draw_net() {
         text_center(note_text[0] ? note_text : "Enviado", 120, 40, C_INK, F_L);
         text_center("Se a TV pedir para confirmar,", 120, 68, C_DIM, F_S);
         text_center("aperte Espaço: OK por IR", 120, 84, C_ACC, F_S);
+        text_center("` volta", 120, 100, C_DIM, F_S);
     }
     tab_bar(TAB_NET);
     paint_end();
@@ -1913,7 +1932,7 @@ static int tab_now() {
     switch (screen) {
         case SCR_REMOTE: return TAB_REMOTE;
         case SCR_SWEEP: return TAB_SWEEP;
-        case SCR_NET: return cast_active() && cast_view() == CAST_PAD ? TAB_REMOTE : TAB_NET;
+        case SCR_NET: return TAB_NET;
         case SCR_NAME: return name_back == SCR_SWEEP ? TAB_SWEEP : TAB_REMOTE;
         case SCR_POWER: return TAB_BLAST;
         case SCR_AC: return TAB_AC;
@@ -1921,7 +1940,7 @@ static int tab_now() {
     }
 }
 
-// Digits and Tab belong to a text field while one is open.
+// Digits belong to a text field while one is open.
 static bool typing_now() {
     if (screen == SCR_NAME) return true;
     if (screen != SCR_NET || !cast_active()) return false;
@@ -1932,10 +1951,8 @@ static bool typing_now() {
 static void switch_tab(int tab) {
     auto_on = false;
     blast_on = false;
-    bool wifi_pad = cast_active() && cast_view() == CAST_PAD;
     if (tab == TAB_REMOTE) {
-        // While a Wi-Fi remote is open, that is the remote.
-        screen = wifi_pad ? SCR_NET : SCR_REMOTE;
+        screen = SCR_REMOTE;
     } else if (tab == TAB_SWEEP) {
         ensure_sweep();
         screen = SCR_SWEEP;
@@ -1949,7 +1966,6 @@ static void switch_tab(int tab) {
         ac_load();
         screen = SCR_AC;
     } else if (tab == TAB_NET) {
-        if (wifi_pad) cast_back();
         screen = SCR_NET;
     } else {
         screen = SCR_MORE;
@@ -2185,12 +2201,13 @@ static void net_ir_ok() {
 // The infrared remote of the brand of the TV found on the network.
 static void net_open_remote() {
     int index = ir_for_brand(cast_tv_brand());
+    if (cast_view() == CAST_PAD) cast_back();
     if (index < 0) {
-        set_note("Sem controle IR desta marca");
-        blip(220, 30);
+        go(SCR_BRANDS);
+        set_note("Escolha a marca IR");
+        blip(1400, 16);
         return;
     }
-    if (cast_view() == CAST_PAD) cast_back();
     open_catalog(index);
 }
 
@@ -2210,6 +2227,11 @@ static void handle_wifi_pad(const Input& in) {
         set_note("Sem resposta da TV");
         blip(220, 20);
     }
+    char wmsg[36];
+    if (wifi_remote_take_notice(wmsg, sizeof(wmsg))) {
+        set_note(wmsg);
+        blip(220, 20);
+    }
     WifiPhase phase = wifi_remote_phase();
     bool ready = phase == WIFI_PHASE_READY;
     if (ready && (in.vol_up || in.vol_down)) {
@@ -2222,7 +2244,7 @@ static void handle_wifi_pad(const Input& in) {
         vol_armed = false;
     }
     if (!in.edge) return;
-    if (in.esc) {
+    if (in.esc || (in.del && phase != WIFI_PHASE_PIN)) {
         cast_back();
         return;
     }
@@ -2237,7 +2259,7 @@ static void handle_wifi_pad(const Input& in) {
             return;
         }
         if (in.enter) {
-            set_note(wifi_remote_submit_pin() ? "PIN enviado" : "O PIN tem 4 números ou mais");
+            set_note(wifi_remote_submit_pin() ? "PIN enviado" : "Confira o PIN");
             return;
         }
         for (int i = 0; i < in.nch; ++i) wifi_remote_type(in.ch[i]);
@@ -2292,11 +2314,13 @@ static void handle_net(const Input& in) {
         return;
     }
     if (has_char(in, 'w')) {
-        cast_ask_wifi();
+        if (wifi_remote_keygen_busy()) set_note("Gerando chave, aguarde");
+        else cast_ask_wifi();
         return;
     }
     if (has_char(in, 'r')) {
-        cast_retry();
+        if (wifi_remote_keygen_busy()) set_note("Gerando chave, aguarde");
+        else cast_retry();
         return;
     }
     if (has_char(in, 'g') && (view == CAST_TV || view == CAST_LINKS || view == CAST_LIST || view == CAST_SENT)) {
@@ -2336,6 +2360,10 @@ static void handle_net(const Input& in) {
         return;
     }
     if (in.enter || (in.space && !on_set)) {
+        if (view == CAST_EMPTY && wifi_remote_keygen_busy()) {
+            set_note("Gerando chave, aguarde");
+            return;
+        }
         if (cast_accept() == CAST_OPEN_IR) net_open_remote();
     }
 }
@@ -2383,16 +2411,18 @@ void ui_loop() {
         if (storage_sound()) blip(1400, 18);
         return;
     }
-    // 1 to 4 and Tab change the tab from anywhere, except inside a text field.
-    if (in.edge && screen != SCR_BOOT && !typing_now()) {
+    // 1 to 6 change the tab outside text fields; Tab changes the tab from anywhere.
+    if (in.edge && screen != SCR_BOOT) {
         int tab = -1;
-        if (has_char(in, '1')) tab = TAB_REMOTE;
-        else if (has_char(in, '2')) tab = TAB_SWEEP;
-        else if (has_char(in, '3')) tab = TAB_BLAST;
-        else if (has_char(in, '4')) tab = TAB_AC;
-        else if (has_char(in, '5')) tab = TAB_NET;
-        else if (has_char(in, '6')) tab = TAB_MORE;
-        else if (in.tab) tab = (tab_now() + 1) % TAB_COUNT;
+        if (!typing_now()) {
+            if (has_char(in, '1')) tab = TAB_REMOTE;
+            else if (has_char(in, '2')) tab = TAB_SWEEP;
+            else if (has_char(in, '3')) tab = TAB_BLAST;
+            else if (has_char(in, '4')) tab = TAB_AC;
+            else if (has_char(in, '5')) tab = TAB_NET;
+            else if (has_char(in, '6')) tab = TAB_MORE;
+        }
+        if (tab < 0 && in.tab && screen != SCR_NAME) tab = (tab_now() + 1) % TAB_COUNT;
         if (tab >= 0) {
             switch_tab(tab);
             return;

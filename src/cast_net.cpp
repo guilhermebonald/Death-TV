@@ -45,6 +45,7 @@ enum DoneKind : uint8_t { DONE_FETCH = 1, DONE_SEND = 2 };
 struct FetchArg {
     uint32_t tag;
     uint8_t index;
+    uint8_t has_brand;
     char loc[120];
 };
 
@@ -157,50 +158,72 @@ static char lower_ch(char c) {
 static bool contains_key(const char* hay, const char* key) {
     if (!hay || !key || !key[0]) return false;
     int klen = (int)strlen(key);
+    auto alnum = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
     for (int i = 0; hay[i]; ++i) {
         int j = 0;
         while (key[j] && hay[i + j] && lower_ch(hay[i + j]) == lower_ch(key[j])) ++j;
         if (j != klen) continue;
-        if (klen <= 3) {
-            char before = i ? hay[i - 1] : ' ';
-            char after = hay[i + klen];
-            auto alnum = [](char c) {
-                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-            };
-            if (alnum(before) || alnum(after)) continue;
-        }
+        char before = i ? hay[i - 1] : ' ';
+        char after = hay[i + klen];
+        if (alnum(before) || alnum(after)) continue;
         return true;
     }
     return false;
 }
 
-static void guess_brand(char* dst, int cap, const char* a, const char* b, const char* c) {
+static void guess_brand(char* dst, int cap, const char* a, const char* b, const char* c, bool allow_android = false) {
     if (cap > 0) dst[0] = 0;
     char hay[140];
     snprintf(hay, sizeof(hay), "%s %s %s", a ? a : "", b ? b : "", c ? c : "");
-    static const char* keys[] = {
-        "samsung", "tizen", "webos", "bravia", "hisense", "vidaa", "panasonic", "viera",
-        "philips", "toshiba", "aquos", "sharp", "grundig", "telefunken", "hitachi",
-        "xiaomi", "chromecast", "android tv", "google tv", "fire tv", "skyworth",
-        "vestel", "sanyo", "nevir", "loewe", "sony", "tcl", "lg", "jvc", "shield", "roku",
+    struct Rule {
+        const char* key;
+        const char* lab;
+        uint8_t prio;  // higher wins; tie breaks by longer key
     };
-    static const char* labs[] = {
-        "Samsung", "Samsung", "LG", "Sony", "Hisense", "Hisense", "Panasonic", "Panasonic",
-        "Philips", "Toshiba", "Sharp", "Sharp", "Grundig", "Telefunken", "Hitachi",
-        "Xiaomi", "Chromecast", "Android TV", "Google TV", "Fire TV", "Skyworth",
-        "Vestel", "Sanyo", "Nevir", "Loewe", "Sony", "TCL", "LG", "JVC", "Shield", "Roku",
+    // Priority tiers: Roku platform (4) > primary TV brands / SEMP TCL (3) >
+    // secondary TV brands (2) > Android/Google TV platforms (1) > generic "android" (0).
+    static const Rule rules[] = {
+        {"roku", "Roku", 4},
+        {"samsung", "Samsung", 3}, {"tizen", "Samsung", 3},
+        {"webos", "LG", 3}, {"lg", "LG", 3}, {"lge", "LG", 3},
+        {"bravia", "Sony", 3}, {"sony", "Sony", 3},
+        {"hisense", "Hisense", 3}, {"vidaa", "Hisense", 3},
+        {"panasonic", "Panasonic", 3}, {"viera", "Panasonic", 3},
+        {"philips", "Philips", 3},
+        {"toshiba", "Toshiba", 3},
+        {"aquos", "Sharp", 3}, {"sharp", "Sharp", 3},
+        {"tcl", "TCL", 3},
+        {"xiaomi", "Xiaomi", 3}, {"mi box", "Xiaomi", 3}, {"mi tv", "Xiaomi", 3}, {"mitv", "Xiaomi", 3},
+        {"philco", "Philco", 3},
+        {"aoc", "AOC", 3},
+        {"jvc", "JVC", 3},
+        {"skyworth", "Skyworth", 3},
+        {"grundig", "Grundig", 2}, {"telefunken", "Telefunken", 2}, {"hitachi", "Hitachi", 2},
+        {"vestel", "Vestel", 2}, {"sanyo", "Sanyo", 2}, {"nevir", "Nevir", 2}, {"loewe", "Loewe", 2},
+        {"semp", "Semp", 2}, {"aiwa", "Aiwa", 2}, {"multilaser", "Multilaser", 2},
+        {"fire tv", "Fire TV", 1}, {"chromecast", "Chromecast", 1},
+        {"google tv", "Google TV", 1}, {"googletv", "Google TV", 1},
+        {"android tv", "Android TV", 1}, {"androidtv", "Android TV", 1},
+        {"shield", "Shield", 1}, {"nvidia", "Shield", 1},
+        {"android", "Android TV", 0},
     };
     int best = -1;
-    int bestlen = 0;
-    int n = (int)(sizeof(keys) / sizeof(keys[0]));
+    int best_prio = -1;
+    int best_len = 0;
+    int n = (int)(sizeof(rules) / sizeof(rules[0]));
     for (int i = 0; i < n; ++i) {
-        int len = (int)strlen(keys[i]);
-        if (len > bestlen && contains_key(hay, keys[i])) {
+        if (rules[i].prio == 0 && !allow_android) continue;
+        int len = (int)strlen(rules[i].key);
+        int prio = rules[i].prio;
+        if ((prio > best_prio || (prio == best_prio && len > best_len)) && contains_key(hay, rules[i].key)) {
             best = i;
-            bestlen = len;
+            best_prio = prio;
+            best_len = len;
         }
     }
-    if (best >= 0) copy_cap(dst, cap, labs[best]);
+    if (best >= 0) copy_cap(dst, cap, rules[best].lab);
 }
 
 static bool hdr_get(const char* pkt, const char* key, char* out, int cap) {
@@ -275,7 +298,8 @@ static bool looks_useful(const char* st, const char* server, const char* dial) {
     return brand[0] != 0;
 }
 
-static void note_device(const char* ip, const char* loc, const char* server, const char* dial, const char* usn, bool is_dial) {
+static void note_device(const char* ip, const char* loc, const char* server, const char* st,
+                        const char* dial, const char* usn, bool is_dial) {
     if (!ip || !ip[0]) return;
     char id[40];
     uuid_of(usn, id, sizeof(id));
@@ -290,7 +314,7 @@ static void note_device(const char* ip, const char* loc, const char* server, con
         copy_cap(g_tv[slot].id, sizeof(g_tv[slot].id), id);
         g_tv[slot].uuid = has_uuid;
         char brand[16];
-        guess_brand(brand, sizeof(brand), server, "", "");
+        guess_brand(brand, sizeof(brand), server, st, usn);
         if (brand[0]) {
             copy_cap(g_tv[slot].brand, sizeof(g_tv[slot].brand), brand);
             copy_cap(g_tv[slot].name, sizeof(g_tv[slot].name), brand);
@@ -334,7 +358,7 @@ static void parse_ssdp(const char* pkt) {
     char ip[16];
     host_of(from, ip, sizeof(ip));
     if (!ip[0]) return;
-    note_device(ip, loc, server, dial, usn, strstr(st, "dial-multiscreen") != nullptr);
+    note_device(ip, loc, server, st, dial, usn, strstr(st, "dial-multiscreen") != nullptr);
 }
 
 static void stop_udp() {
@@ -436,31 +460,52 @@ public:
 // Application-URL header of this reply, not in the announcement.
 static void job_fetch(const void* arg) {
     const FetchArg* a = static_cast<const FetchArg*>(arg);
+    uint32_t fetch_start = millis();
     static NetDone d;
     memset(&d, 0, sizeof(d));
     d.what = DONE_FETCH;
     d.tag = a->tag;
     d.index = a->index;
     memset(&g_xml, 0, sizeof(g_xml));
-    HTTPClient http;
-    http.setReuse(false);
-    http.setConnectTimeout(1200);
-    http.setTimeout(1500);
-    http.useHTTP10(true);
-    if (http.begin(a->loc)) {
-        const char* want[] = {"Application-URL"};
-        http.collectHeaders(want, 1);
-        if (http.GET() == HTTP_CODE_OK) {
-            String app = http.header("Application-URL");
-            if (app.startsWith("http://") && app.length() < sizeof(d.dial)) copy_cap(d.dial, sizeof(d.dial), app.c_str());
-            XmlFeed feed;
-            http.writeToStream(&feed);
-            d.ok = true;
+    if (strncmp(a->loc, "https://", 8) != 0) {
+        HTTPClient http;
+        http.setReuse(false);
+        http.setConnectTimeout(1200);
+        http.setTimeout(1500);
+        http.useHTTP10(true);
+        if (http.begin(a->loc)) {
+            const char* want[] = {"Application-URL"};
+            http.collectHeaders(want, 1);
+            if (http.GET() == HTTP_CODE_OK) {
+                String app = http.header("Application-URL");
+                if (app.startsWith("http://") && app.length() < sizeof(d.dial)) copy_cap(d.dial, sizeof(d.dial), app.c_str());
+                XmlFeed feed;
+                http.writeToStream(&feed);
+                d.ok = true;
+            }
+            http.end();
         }
-        http.end();
     }
     if (g_xml.friendly[0]) copy_text(d.name, sizeof(d.name), g_xml.friendly);
-    guess_brand(d.brand, sizeof(d.brand), g_xml.friendly, g_xml.maker, g_xml.model);
+    guess_brand(d.brand, sizeof(d.brand), g_xml.friendly, g_xml.maker, g_xml.model, true);
+    if (!d.brand[0] && !a->has_brand && (uint32_t)(millis() - fetch_start) < 3200) {
+        char ip[16];
+        host_of(a->loc, ip, sizeof(ip));
+        if (ip[0]) {
+            WiFiClient probe;
+            if (probe.connect(ip, 8060, 180)) {
+                copy_cap(d.brand, sizeof(d.brand), "Roku");
+            } else {
+                probe.stop();
+                if ((uint32_t)(millis() - fetch_start) < 3500 &&
+                    (probe.connect(ip, 6466, 180) ||
+                     ((uint32_t)(millis() - fetch_start) < 3700 && (probe.stop(), probe.connect(ip, 6467, 180))))) {
+                    copy_cap(d.brand, sizeof(d.brand), "Android TV");
+                }
+            }
+            probe.stop();
+        }
+    }
     if (g_done) xQueueSend(g_done, &d, 0);
 }
 
@@ -486,12 +531,14 @@ static void job_send(const void* arg) {
 }
 
 static bool post_fetch(int index) {
+    if (wifi_remote_keygen_busy()) return false;
     const Tv& tv = g_tv[index];
-    if (!g_done || !tv.loc[0] || !strncmp(tv.loc, "https://", 8)) return false;
+    if (!g_done || !tv.loc[0]) return false;
     FetchArg a;
     memset(&a, 0, sizeof(a));
     a.tag = g_seek_id;
     a.index = (uint8_t)index;
+    a.has_brand = tv.brand[0] != 0;
     copy_cap(a.loc, sizeof(a.loc), tv.loc);
     return net_post(job_fetch, &a, sizeof(a));
 }
@@ -560,6 +607,11 @@ static void ask_ssdp() {
 }
 
 static void start_seek() {
+    if (wifi_remote_keygen_busy()) {
+        detail("Gerando chave, aguarde");
+        touch();
+        return;
+    }
     stop_udp();
     memset(g_tv, 0, sizeof(g_tv));
     g_tv_n = 0;
@@ -590,10 +642,18 @@ static void start_join() {
 
 static void fill_acts() {
     g_act_n = 0;
-    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Controle Wi-Fi");
-    g_act[g_act_n].kind = ACT_WIFI;
-    g_act[g_act_n].link = 0;
-    ++g_act_n;
+    const Tv* tv = (g_chosen >= 0 && g_chosen < g_tv_n) ? &g_tv[g_chosen] : nullptr;
+    if (tv && wifi_remote_supported(tv->brand)) {
+        copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Controle Wi-Fi");
+        g_act[g_act_n].kind = ACT_WIFI;
+        g_act[g_act_n].link = 0;
+        ++g_act_n;
+    } else {
+        copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Controle IR");
+        g_act[g_act_n].kind = ACT_IR;
+        g_act[g_act_n].link = 0;
+        ++g_act_n;
+    }
     copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Rickroll");
     g_act[g_act_n].kind = ACT_RICK;
     g_act[g_act_n].link = 0;
@@ -602,10 +662,12 @@ static void fill_acts() {
     g_act[g_act_n].kind = ACT_CUSTOM;
     g_act[g_act_n].link = 0;
     ++g_act_n;
-    copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Controle IR");
-    g_act[g_act_n].kind = ACT_IR;
-    g_act[g_act_n].link = 0;
-    ++g_act_n;
+    if (tv && wifi_remote_supported(tv->brand)) {
+        copy_cap(g_act[g_act_n].label, sizeof(g_act[0].label), "Controle IR");
+        g_act[g_act_n].kind = ACT_IR;
+        g_act[g_act_n].link = 0;
+        ++g_act_n;
+    }
 }
 
 static void fill_links() {
@@ -823,6 +885,11 @@ static const Tv* focus_tv() {
 
 void cast_ask_wifi() {
     if (!g_on) return;
+    if (wifi_remote_keygen_busy()) {
+        detail("Gerando chave, aguarde");
+        touch();
+        return;
+    }
     stop_udp();
     WiFi.scanDelete();
     WiFi.disconnect(false);
@@ -945,10 +1012,6 @@ void cast_poll() {
 
 bool cast_active() { return g_on; }
 
-bool cast_busy() {
-    return g_on && (g_scanning || g_view == CAST_JOIN || g_view == CAST_SEEK);
-}
-
 bool cast_take_touch() {
     bool was = g_touch;
     g_touch = false;
@@ -1021,6 +1084,11 @@ const char* cast_tv_ip() {
 
 void cast_retry() {
     if (!g_on) return;
+    if (wifi_remote_keygen_busy()) {
+        detail("Gerando chave, aguarde");
+        touch();
+        return;
+    }
     if (g_view == CAST_FAIL) {
         start_join();
         return;

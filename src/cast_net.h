@@ -36,7 +36,6 @@ void cast_enter();
 void cast_leave();
 void cast_poll();
 bool cast_active();
-bool cast_busy();
 bool cast_take_touch();
 
 CastView cast_view();

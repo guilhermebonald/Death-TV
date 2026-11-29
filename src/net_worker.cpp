@@ -35,8 +35,8 @@ static bool start() {
     if (!g_jobs) return false;
     // Core 0, next to the Wi-Fi stack. The Arduino loop sends infrared from
     // core 1 with software timing, and must not be interrupted by this task.
-    // The stack is sized for a TLS handshake (the loop task has 8 KB).
-    if (xTaskCreatePinnedToCore(run, "net", 10240, nullptr, 1, &g_task, 0) != pdPASS) {
+    // The stack is sized for TLS handshakes and RSA keygen (the loop task has 8 KB).
+    if (xTaskCreatePinnedToCore(run, "net", 12288, nullptr, 1, &g_task, 0) != pdPASS) {
         g_task = nullptr;
         return false;
     }

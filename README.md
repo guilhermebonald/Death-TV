@@ -2,7 +2,7 @@
 
 **Controle remoto infravermelho e por Wi-Fi para o M5Stack Cardputer ADV, para TVs e ar-condicionado, com a interface em português.**
 
-Versão 1.2.0. É uma variação do [META TV 1.1.10](https://github.com/Katiuxa/Meta-TV-IR/releases/tag/v1.1.10), de Katiuxa: o catálogo de códigos e os controles de rede vêm de lá. A interface, a navegação e as correções listadas no fim são desta versão.
+Versão 1.3.0. É uma variação do [META TV 1.1.10](https://github.com/Katiuxa/Meta-TV-IR/releases/tag/v1.1.10), de Katiuxa: o catálogo de códigos e os controles de rede vêm de lá. A interface, a navegação e as correções listadas no fim são desta versão.
 
 O aparelho liga direto no controle da última TV usada. As teclas do Cardputer são as teclas da TV: não há um cursor para levar até o botão. O resto fica em seis abas.
 
@@ -24,7 +24,7 @@ As imagens são geradas no PC pelo próprio código da interface, com a mesma bi
 
 | Tecla | Aba | Para quê |
 | :--- | :--- | :--- |
-| `1` | **Controle** | O controle da TV escolhida, por infravermelho ou por Wi-Fi |
+| `1` | **Controle** | O controle infravermelho da TV escolhida |
 | `2` | **Buscar** | Descobrir a marca de uma TV desconhecida |
 | `3` | **BF** | Brute Force: liga ou desliga as TVs por perto |
 | `4` | **Ar** | Controle de ar-condicionado |
@@ -50,7 +50,7 @@ As imagens são geradas no PC pelo próprio código da interface, com a mesma bi
 | `N` e `B` | Canal seguinte e anterior |
 | `S` | Guarda a TV nos salvos |
 
-Com um controle Wi-Fi aberto, as mesmas teclas vão pela rede e o espaço manda só o OK por infravermelho, para aceitar um pedido que a TV mostre na tela.
+O controle Wi-Fi abre na aba **Rede**, usa as mesmas teclas desta tabela, o `Espaço` manda só o OK por infravermelho (para aceitar um pedido que a TV mostre na tela), a crase (`` ` ``) ou `Del` voltam para a TV escolhida e `1` abre o controle IR.
 
 ---
 
@@ -73,10 +73,13 @@ A região (em **Mais**) encurta a lista: **Brasil**, Américas, Europa, Ásia, J
 
 * `OK` liga o Wi-Fi e mostra as redes. A senha é digitada uma vez e fica guardada no aparelho.
 * A busca faz a pergunta padrão da rede (SSDP) e mostra as TVs que responderem. Não varre endereços IP.
-* Em uma TV encontrada: **Controle Wi-Fi**, **Rickroll**, **Enviar vídeo** e **Controle IR**.
-* O controle Wi-Fi funciona com Samsung, LG, Sony, Roku, Panasonic e Philips. A TV pode pedir para permitir ou mostrar um PIN.
+* Em uma TV com controle Wi-Fi suportado: **Controle Wi-Fi**, **Rickroll**, **Enviar vídeo** e **Controle IR**. Em TVs sem controle Wi-Fi suportado, a tela avisa que **Esta TV só aceita infravermelho** e oferece **Controle IR**, **Rickroll** e **Enviar vídeo**.
+* O controle Wi-Fi funciona com:
+  * **Samsung**, **LG**, **Sony**, **Roku**, **Panasonic** e **Philips** (protocolos próprios de rede local).
+  * **Android TV / Google TV** (protocolo Remote v2 nas portas TLS `6467` e `6466`): **Android TV**, **Google TV**, **Chromecast com Google TV**, **NVIDIA Shield**, **Xiaomi**, **Skyworth** e TVs **TCL**, **Philco**, **AOC**, **Semp**, **Multilaser**, **Aiwa**, **Hisense**, **Sharp**, **Toshiba**, **JVC**, **Sony** e **Philips** com Android/Google TV (quando a marca também existe com Roku ou HTTP próprio, o aparelho testa qual porta responde).
+  * No primeiro pareamento Android TV / Google TV, o aparelho gera e guarda um certificado RSA próprio e a TV exibe um PIN hexadecimal de 6 caracteres (`0-9`, `A-F`) para digitar no Cardputer; nas próximas conexões o pareamento já fica salvo.
 * Enviar vídeo aceita o código de 11 caracteres ou um endereço `youtube.com`, `youtu.be`, Shorts, embed ou live. `X` apaga um link guardado, `E` edita.
-* `R` procura de novo. `W` escolhe outra rede. A crase no começo da aba desliga o Wi-Fi.
+* `R` procura de novo. `W` escolhe outra rede. A crase (`` ` ``) ou `Del` voltam um nível (em campos de texto, a crase volta e `Del` apaga um caractere; no começo da aba, ambos desligam o Wi-Fi). `Tab` e `1`–`6` trocam de aba.
 
 Use nas suas TVs, ou com a permissão de quem é dono delas.
 
@@ -173,8 +176,10 @@ A senha do Wi-Fi é digitada no aparelho. O `wifi.txt` deste repositório é um 
 * **Aba própria para o Brute Force (BF)**, com os códigos de liga/desliga do TV-B-Gone (listas da América do Norte e da Europa) depois do catálogo.
 * **Códigos NECext saem inteiros.** O segundo byte do comando era trocado pelo inverso do primeiro. Isso corrige o volume da Magnavox e os arquivos `NECext` do cartão SD.
 * **A tela não trava.** Pareamento, teclas e pedidos à TV rodam em uma tarefa em segundo plano.
+* **Controle Wi-Fi para Android TV e Google TV** (protocolo Remote v2, portas `6467` e `6466`), com pareamento por PIN que fica salvo no aparelho.
+* **A aba Rede não prende mais.** A crase ou `Del` voltam um nível, `Tab` e `1`–`6` trocam de aba e o controle Wi-Fi continua dentro da Rede.
 
-O aparelho liga e mostra a interface no Cardputer ADV. Os códigos novos ainda não foram testados em TVs de verdade.
+O aparelho liga e mostra a interface no Cardputer ADV. Os códigos novos ainda não foram testados em TVs de verdade, e o controle Android TV / Google TV também não.
 
 **Licenças dos códigos.** As tabelas misturam fontes com licenças diferentes (CC BY-SA, AGPL, GPL e CC0). Antes de publicar ou vender este firmware, confira se essas licenças combinam com o uso que você pretende.
 
